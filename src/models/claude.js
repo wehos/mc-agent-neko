@@ -1,6 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { strictFormat } from '../utils/text.js';
 import { getKey } from '../utils/keys.js';
+import { applyThinkingOverride, clonePlain } from './providers.js';
 
 export class Claude {
     static prefix = 'anthropic';
@@ -17,24 +18,34 @@ export class Claude {
         this.anthropic = new Anthropic(config);
     }
 
-    async sendRequest(turns, systemMessage) {
+    async sendRequest(turns, systemMessage, stop_seq = undefined, opts = undefined) {
+        if (opts === undefined && stop_seq && typeof stop_seq === 'object' && !Array.isArray(stop_seq)) {
+            opts = stop_seq;
+            stop_seq = undefined;
+        }
         const messages = strictFormat(turns);
+        const model = this.model_name || "claude-sonnet-4-6";
+        const thinkingOverride = opts?.thinkingOverride;
+        const reqParams = thinkingOverride
+            ? applyThinkingOverride(this.params, 'anthropic', thinkingOverride, { model, nativeSdk: true })
+            : clonePlain(this.params);
+
         let res = null;
         try {
             console.log(`Awaiting anthropic response from ${this.model_name}...`)
-            if (!this.params.max_tokens) {
-                if (this.params.thinking?.budget_tokens) {
-                    this.params.max_tokens = this.params.thinking.budget_tokens + 1000;
+            if (!reqParams.max_tokens) {
+                if (reqParams.thinking?.budget_tokens) {
+                    reqParams.max_tokens = reqParams.thinking.budget_tokens + 1000;
                     // max_tokens must be greater than thinking.budget_tokens
                 } else {
-                    this.params.max_tokens = 4096;
+                    reqParams.max_tokens = 4096;
                 }
             }
             const resp = await this.anthropic.messages.create({
-                model: this.model_name || "claude-sonnet-4-6",
+                model,
                 system: systemMessage,
                 messages: messages,
-                ...(this.params || {})
+                ...reqParams
             });
 
             console.log('Received.')

@@ -15,26 +15,12 @@
 
 import OpenAIApi from 'openai';
 import { getProviderCredentials } from '../utils/keys.js';
-import { healThinkingParams } from './providers.js';
+import { applyThinkingOverride, clonePlain, healThinkingParams } from './providers.js';
 import { strictFormat } from '../utils/text.js';
 import { stripThink } from '../utils/think.js';
 
 // stop 参数只吃数组的家族。多数网关字符串/数组都收，只有这几家挑食。
 const STOP_MUST_BE_ARRAY = new Set(['glm']);
-
-/** 深拷贝 params。含函数/循环引用等 JSON 装不下的东西时退回浅拷贝，绝不因此抛错。 */
-function clonePlain(obj) {
-    if (!obj || typeof obj !== 'object') return {};
-    try {
-        return structuredClone(obj);
-    } catch {
-        try {
-            return JSON.parse(JSON.stringify(obj));
-        } catch {
-            return { ...obj };
-        }
-    }
-}
 
 export class OpenAICompatible {
     /**
@@ -89,14 +75,24 @@ export class OpenAICompatible {
         return stop_seq;
     }
 
-    async sendRequest(turns, systemMessage, stop_seq = '***') {
+    async sendRequest(turns, systemMessage, stop_seq = '***', opts = undefined) {
+        if (opts === undefined && stop_seq && typeof stop_seq === 'object' && !Array.isArray(stop_seq)) {
+            opts = stop_seq;
+            stop_seq = '***';
+        }
         let messages = [{ role: 'system', content: systemMessage }].concat(turns);
         messages = strictFormat(messages);
 
+        const model = this.model_name || this.spec.default_model || '';
+        const thinkingOverride = opts?.thinkingOverride;
+        const reqParams = thinkingOverride
+            ? applyThinkingOverride(this.params, this.spec.key, thinkingOverride, { model })
+            : clonePlain(this.params);
+
         const pack = {
-            model: this.model_name || this.spec.default_model || '',
+            model,
             messages,
-            ...clonePlain(this.params),
+            ...reqParams,
         };
         const stop = this._shapeStop(stop_seq);
         if (stop !== undefined && pack.stop === undefined) pack.stop = stop;
@@ -117,7 +113,7 @@ export class OpenAICompatible {
             if (choice.finish_reason === 'length') throw new Error('Context length exceeded');
             console.log('Received.');
 
-            if (choice.message?.reasoning_content && !this._warned_reasoning) {
+            if (choice.message?.reasoning_content && !this._warned_reasoning && !thinkingOverride) {
                 this._warned_reasoning = true;
                 console.warn(
                     `「${this.spec.label}」这次回复里带了思考过程（reasoning_content），说明思考模式没关掉。` +
@@ -130,16 +126,26 @@ export class OpenAICompatible {
             const msg = err?.message || '';
             if ((msg === 'Context length exceeded' || err?.code === 'context_length_exceeded') && turns.length > 1) {
                 console.log('Context length exceeded, trying again with shorter context.');
-                return await this.sendRequest(turns.slice(1), systemMessage, stop_seq);
+                return await this.sendRequest(turns.slice(1), systemMessage, stop_seq, opts);
             }
-            // 思考旋钮被这家网关/模型拒 → 解析它支持的档位，改掉重试一次。
-            // （各家对"关思考"的取值口径不一致，注册表里写死任何一个都会有模型不认。）
-            const healed = healThinkingParams(this.params, err);
-            if (healed && !this._thinkingHealed) {
-                this._thinkingHealed = true;
-                this.params = healed.params;
-                console.warn(`⚙️ 「${this.spec.label}」${healed.note}。正在用新档位重试…`);
-                return await this.sendRequest(turns, systemMessage, stop_seq);
+            // 思考旋钮被这家网关/模型拒：
+            // 若是单次 thinkingOverride 触发的拒绝，仅放弃本次覆盖回退基础参数重试，绝不污染 this.params；
+            // 若是基础 this.params 被拒，则解析支持的档位就地自愈并重试一次。
+            if (thinkingOverride) {
+                const healedOverride = healThinkingParams(reqParams, err);
+                if (healedOverride) {
+                    console.warn(`⚙️ 「${this.spec.label}」单次思考覆盖 "${thinkingOverride}" 不被接受，已回退基础参数重试…`);
+                    const { thinkingOverride: _drop, ...restOpts } = opts || {};
+                    return await this.sendRequest(turns, systemMessage, stop_seq, restOpts);
+                }
+            } else {
+                const healed = healThinkingParams(this.params, err);
+                if (healed && !this._thinkingHealed) {
+                    this._thinkingHealed = true;
+                    this.params = healed.params;
+                    console.warn(`⚙️ 「${this.spec.label}」${healed.note}。正在用新档位重试…`);
+                    return await this.sendRequest(turns, systemMessage, stop_seq, opts);
+                }
             }
             // 把真实原因打出来 —— 'My brain disconnected' 对排查毫无信息量
             const why = err?.error?.message || msg || String(err);

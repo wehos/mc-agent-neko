@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import { strictFormat } from '../utils/text.js';
 import { getKey } from '../utils/keys.js';
+import { applyThinkingOverride, clonePlain } from './providers.js';
 
 
 export class Gemini {
@@ -34,7 +35,11 @@ export class Gemini {
         this.genAI = new GoogleGenAI({ apiKey: getKey('GEMINI_API_KEY') });
     }
 
-    async sendRequest(turns, systemMessage) {
+    async sendRequest(turns, systemMessage, stop_seq = undefined, opts = undefined) {
+        if (opts === undefined && stop_seq && typeof stop_seq === 'object' && !Array.isArray(stop_seq)) {
+            opts = stop_seq;
+            stop_seq = undefined;
+        }
         console.log('Awaiting Google API response...');
 
         turns = strictFormat(turns);
@@ -46,13 +51,19 @@ export class Gemini {
             });
         }
 
+        const model = this.model_name || "gemini-3-flash-preview";
+        const thinkingOverride = opts?.thinkingOverride;
+        const reqParams = thinkingOverride
+            ? applyThinkingOverride(this.params, 'google', thinkingOverride, { model, nativeSdk: true })
+            : clonePlain(this.params);
+
         const result = await this.genAI.models.generateContent({
-            model: this.model_name || "gemini-3-flash-preview",
+            model,
             contents: contents,
 
             config: {
                 systemInstruction: systemMessage,
-                ...(this.params || {})
+                ...reqParams
             }
         });
         const response = await result.text;

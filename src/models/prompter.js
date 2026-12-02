@@ -14,6 +14,31 @@ import { getProvider, listProviders } from './providers.js';
 import { stripThink } from '../utils/think.js';
 import { dataPath } from '../utils/paths.js';
 import { withTimeout, EMBED_TIMEOUT_MS } from '../utils/timeout.js';
+import { EvidenceReflection } from './evidence_reflection.js';
+
+const STATIC_PLACEHOLDERS = ['$COMMAND_DOCS', '$CODE_DOCS', '$EXAMPLES'];
+const DYNAMIC_PLACEHOLDERS = ['$SELF_PROMPT', '$MEMORY', '$STATS', '$INVENTORY'];
+
+/**
+ * 校验 prompt 模板是否满足 KV-Cache 静态前缀顺序：
+ * 所有存在的静态段占位符（$COMMAND_DOCS / $CODE_DOCS / $EXAMPLES）必须位于
+ * 所有存在的动态段占位符（$SELF_PROMPT / $MEMORY / $STATS / $INVENTORY）之前。
+ * @param {string} template
+ * @returns {boolean}
+ */
+export function isStaticPrefixOrdered(template) {
+    if (typeof template !== 'string') return false;
+    const staticPositions = STATIC_PLACEHOLDERS
+        .map(p => template.indexOf(p))
+        .filter(i => i >= 0);
+    const dynamicPositions = DYNAMIC_PLACEHOLDERS
+        .map(p => template.indexOf(p))
+        .filter(i => i >= 0);
+    if (staticPositions.length === 0 || dynamicPositions.length === 0) return true;
+    const lastStatic = Math.max(...staticPositions);
+    const firstDynamic = Math.min(...dynamicPositions);
+    return lastStatic < firstDynamic;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -81,7 +106,19 @@ export class Prompter {
         };
 
         let chat_model_profile = selectAPI(inherit(this.profile.model));
+        this._chat_thinking = chat_model_profile.thinking ?? this.thinking ?? 'off';
+        this._chat_provider = chat_model_profile.api || '';
+        this._chat_model_name = chat_model_profile.model || '';
         this.chat_model = createModel(chat_model_profile, 'chat');
+
+        const reflectionCfg = this.profile.evidence_reflection;
+        if (reflectionCfg === false) {
+            this.evidence_reflection = new EvidenceReflection({ enabled: false });
+        } else if (reflectionCfg && typeof reflectionCfg === 'object') {
+            this.evidence_reflection = new EvidenceReflection({ enabled: true, ...reflectionCfg });
+        } else {
+            this.evidence_reflection = new EvidenceReflection({ enabled: true });
+        }
 
         if (this.profile.code_model) {
             let code_model_profile = selectAPI(inherit(this.profile.code_model));
@@ -263,7 +300,7 @@ export class Prompter {
             prompt = prompt.replaceAll('$CONVO', 'Recent conversation:\n' + stringifyTurns(messages));
         if (prompt.includes('$SELF_PROMPT')) {
             // if active or paused, show the current goal
-            let self_prompt = !this.agent.self_prompter.isStopped() ? `YOUR CURRENT ASSIGNED GOAL: "${this.agent.self_prompter.prompt}"\n` : '';
+            let self_prompt = !this.agent.self_prompter.isStopped() ? `YOUR CURRENT ASSIGNED GOAL: "${this.agent.self_prompter.prompt}"` : '';
             prompt = prompt.replaceAll('$SELF_PROMPT', self_prompt);
         }
         if (prompt.includes('$LAST_GOALS')) {
@@ -310,9 +347,29 @@ export class Prompter {
         this.last_prompt_time = Date.now();
     }
 
-    async promptConvo(messages) {
+    async promptConvo(messages, opts = {}) {
         this.most_recent_msg_time = Date.now();
         let current_msg_time = this.most_recent_msg_time;
+
+        // 单次思考档位解析（在重试循环之外判定，保证同一次 promptConvo 最多消耗一次证据配额）：
+        // 1. 若调用方显式传入 opts.thinkingOverride，直接采用；
+        // 2. 否则若传入 opts.retryEvidence，交由 EvidenceReflection 按冷却与结构化证据决定是否单次升至 low；
+        // 3. 若用户已显式设置非 off 思考档位，EvidenceReflection 自动跳过，绝不覆盖。
+        let effectiveThinkingOverride = null;
+        if (opts && typeof opts.thinkingOverride === 'string' && opts.thinkingOverride.trim()) {
+            effectiveThinkingOverride = opts.thinkingOverride.trim();
+        } else if (opts && opts.retryEvidence && this.evidence_reflection) {
+            const baseThinking = this._chat_thinking ?? this.thinking ?? 'off';
+            const decision = this.evidence_reflection.selectThinking(baseThinking, opts.retryEvidence, {
+                signal: opts.signal,
+                provider: this._chat_provider,
+                model: this._chat_model_name,
+            });
+            if (decision.selected && decision.thinkingOverride) {
+                effectiveThinkingOverride = decision.thinkingOverride;
+                console.log(`🧠 [EvidenceReflection] 触发单次 ${effectiveThinkingOverride} 思考（原因: ${decision.reason}）`);
+            }
+        }
 
         for (let i = 0; i < 3; i++) { // try 3 times to avoid hallucinations
             await this.checkCooldown();
@@ -325,7 +382,9 @@ export class Prompter {
             let generation;
 
             try {
-                generation = await this.chat_model.sendRequest(messages, prompt);
+                generation = effectiveThinkingOverride
+                    ? await this.chat_model.sendRequest(messages, prompt, undefined, { thinkingOverride: effectiveThinkingOverride })
+                    : await this.chat_model.sendRequest(messages, prompt);
                 if (typeof generation !== 'string') {
                     console.error('Error: Generated response is not a string', generation);
                     throw new Error('Generated response is not a string');
