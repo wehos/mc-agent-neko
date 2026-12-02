@@ -838,4 +838,23 @@ export const actionsList = [
             await skills.useToolOn(agent.bot, tool_name, target);
         })
     },
+    {
+        name: '!viewFurnace',
+        description: 'Inspect the nearest furnace, blast furnace, or smoker without removing items (shows input, fuel, output, and remaining smelt time).',
+        params: { },
+        perform: runAsAction(async (agent) => {
+            await skills.viewFurnaceContent(agent.bot);
+        })
+    },
+    {
+        name: '!enchant',
+        description: 'Enchant an item in your inventory at the nearest enchanting table (requires lapis_lazuli and experience levels). Pass choice -1 to auto-pick the strongest affordable enchantment, or 0/1/2 for a specific slot.',
+        params: {
+            'item_name': { type: 'ItemName', description: 'The name of the item in inventory to enchant.' },
+            'choice': { type: 'int', description: 'Enchantment slot index (0, 1, or 2), or -1 to auto-pick the strongest affordable offer.', domain: [-1, 2, '[]'] }
+        },
+        perform: runAsAction(async (agent, item_name, choice) => {
+            await skills.doEnchant(agent.bot, item_name, choice < 0 ? null : choice);
+        })
+    },
 ];
