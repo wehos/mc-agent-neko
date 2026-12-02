@@ -3,6 +3,10 @@ import { NPCData } from './npc/data.js';
 import settings from './settings.js';
 import { dataPath } from '../utils/paths.js';
 
+const PINNED_CONSTRAINTS_HEADER = '[Pinned Task Constraints - Preserve Verbatim]';
+const PINNED_CONSTRAINTS_FOOTER = '[/Pinned Task Constraints]';
+const PINNED_BLOCK_RE = /\[Pinned Task Constraints - Preserve Verbatim\][\s\S]*?\[\/Pinned Task Constraints\]\s*/g;
+
 
 export class History {
     constructor(agent) {
@@ -18,7 +22,9 @@ export class History {
         this.turns = [];
 
         // Natural language memory as a summary of recent messages + previous memory
-        this.memory = '';
+        this._summaryMemory = '';
+        // Verbatim original task constraints that survive summarization & 500-char truncation
+        this._pinnedConstraints = [];
 
         // Maximum number of messages to keep in context before saving chunk to memory
         this.max_messages = settings.max_messages;
@@ -29,19 +35,65 @@ export class History {
         // and improves the quality of the memory summary
     }
 
+    get memory() {
+        return this._composeMemory(this._summaryMemory);
+    }
+
+    set memory(value) {
+        this._summaryMemory = this._stripPinnedBlock(value == null ? '' : String(value));
+    }
+
+    pinConstraint(text) {
+        const normalized = String(text == null ? '' : text).trim();
+        if (!normalized) return false;
+        if (!this._pinnedConstraints.includes(normalized)) {
+            this._pinnedConstraints.push(normalized);
+        }
+        return true;
+    }
+
+    clearConstraints() {
+        this._pinnedConstraints = [];
+    }
+
+    getPinnedConstraints() {
+        return [...this._pinnedConstraints];
+    }
+
+    _formatPinnedBlock() {
+        if (!this._pinnedConstraints.length) return '';
+        const lines = this._pinnedConstraints.map((c) => `- ${c}`).join('\n');
+        return `${PINNED_CONSTRAINTS_HEADER}\n${lines}\n${PINNED_CONSTRAINTS_FOOTER}`;
+    }
+
+    _stripPinnedBlock(text) {
+        if (!text) return '';
+        return String(text).replace(PINNED_BLOCK_RE, '').trim();
+    }
+
+    _composeMemory(summaryText) {
+        const pinned = this._formatPinnedBlock();
+        const summary = summaryText == null ? '' : String(summaryText);
+        if (!pinned) return summary;
+        if (!summary.trim()) return pinned;
+        return `${pinned}\n\n${summary}`;
+    }
+
     getHistory() { // expects an Examples object
         return JSON.parse(JSON.stringify(this.turns));
     }
 
     async summarizeMemories(turns) {
         console.log("Storing memories...");
-        this.memory = await this.agent.prompter.promptMemSaving(turns);
+        const raw = await this.agent.prompter.promptMemSaving(turns);
+        let summary = this._stripPinnedBlock(raw == null ? '' : String(raw));
 
-        if (this.memory.length > 500) {
-            this.memory = this.memory.slice(0, 500);
-            this.memory += '...(Memory truncated to 500 chars. Compress it more next time)';
+        if (summary.length > 500) {
+            summary = summary.slice(0, 500);
+            summary += '...(Memory truncated to 500 chars. Compress it more next time)';
         }
 
+        this._summaryMemory = summary;
         console.log("Memory updated to: ", this.memory);
     }
 
@@ -90,7 +142,8 @@ export class History {
             // in ACTIVE state; we scrub it from the persisted snapshot so restart comes up headless.
             const _mActive = !!(this.agent && this.agent._missionEnabled && this.agent.adminMission && this.agent.adminMission.isActive());
             const data = {
-                memory: this.memory,
+                memory: this._summaryMemory,
+                pinned_constraints: _mActive ? [] : [...this._pinnedConstraints],
                 turns: this.turns,
                 self_prompting_state: _mActive ? 0 : this.agent.self_prompter.state,   // 0 === SelfPrompter STOPPED
                 self_prompt: (_mActive || this.agent.self_prompter.isStopped()) ? null : this.agent.self_prompter.prompt,
@@ -112,7 +165,10 @@ export class History {
                 return null;
             }
             const data = JSON.parse(readFileSync(this.memory_fp, 'utf8'));
-            this.memory = data.memory || '';
+            this._summaryMemory = this._stripPinnedBlock(data.memory || '');
+            this._pinnedConstraints = Array.isArray(data.pinned_constraints)
+                ? data.pinned_constraints.map((s) => String(s == null ? '' : s).trim()).filter(Boolean)
+                : [];
             this.turns = data.turns || [];
             console.log('Loaded memory:', this.memory);
             return data;
@@ -124,6 +180,7 @@ export class History {
 
     clear() {
         this.turns = [];
-        this.memory = '';
+        this._summaryMemory = '';
+        this._pinnedConstraints = [];
     }
 }

@@ -1,4 +1,5 @@
 import { WebSocketServer } from 'ws';
+import { createHash } from 'node:crypto';
 import fs from 'fs';
 import { serverProxy } from '../agent/mindserver_proxy.js';
 
@@ -96,10 +97,231 @@ class WSMessageServer {
         this.screenshotInterval = null;
         this.screenshotInProgress = false; // Prevent concurrent screenshots
         this.currentTask = null;
+        this.currentTaskId = null;
+        this.currentRequestKey = null;
         this.taskStartTime = null;
         this.taskCompleted = false; // Track task completion status
         this.lastTaskCompletionTime = null; // Track when task was completed
+        this._lastTaskCompletionCursor = null;
+        this._lastTaskOutcomeKind = null;
         this.nanWarningLogged = false; // Track if NaN warning has been logged
+
+        // Monotonic run_id + cursor event stream & requestKey delegation registry
+        this.runId = 1;
+        this.cursor = 0;
+        this._eventLog = [];
+        this._maxEventLog = 512;
+        this._delegations = new Map();
+        this._taskIdToRequestKey = new Map();
+        this._maxDelegations = 256;
+    }
+
+    goalHash(text) {
+        return createHash('sha256').update(String(text == null ? '' : text).trim()).digest('hex');
+    }
+
+    startNewRun() {
+        this.runId += 1;
+        this.cursor = 0;
+        this._eventLog = [];
+        return this.runId;
+    }
+
+    _isCursorEventType(type) {
+        return type === 'task_finished'
+            || type === 'task_accepted'
+            || type === 'task_status'
+            || type === 'skill_result'
+            || type === 'cancel_result'
+            || type === 'alert'
+            || type === 'log'
+            || type === 'ingame_chat'
+            || type === 'error';
+    }
+
+    _recordEvent(payload) {
+        if (!payload || typeof payload !== 'object') return payload;
+        if (Number.isInteger(payload.run_id) && Number.isInteger(payload.cursor)) {
+            return payload;
+        }
+        this.cursor += 1;
+        const stamped = {
+            ...payload,
+            run_id: this.runId,
+            cursor: this.cursor,
+            event_id: `${this.runId}:${this.cursor}`,
+        };
+        this._eventLog.push(stamped);
+        if (this._eventLog.length > this._maxEventLog) {
+            this._eventLog.shift();
+        }
+        return stamped;
+    }
+
+    _sendToClientOrBroadcast(ws, payload) {
+        if (ws && typeof ws.send === 'function') {
+            if (ws.readyState == null || ws.readyState === ws.OPEN || ws.readyState === 1) {
+                ws.send(JSON.stringify(payload));
+                return;
+            }
+        }
+        this.broadcast(payload);
+    }
+
+    getEventsAfter({ run_id = null, after_cursor = 0, limit = 64 } = {}) {
+        const safeLimit = Math.max(1, Math.min(256, Number.isInteger(limit) ? limit : 64));
+        const after = (Number.isInteger(after_cursor) && after_cursor >= 0) ? after_cursor : 0;
+
+        if (run_id != null && run_id !== this.runId) {
+            const events = this._eventLog.slice(0, safeLimit);
+            const nextCursor = events.length ? events[events.length - 1].cursor : this.cursor;
+            return {
+                run_id: this.runId,
+                requested_run_id: run_id,
+                run_changed: true,
+                gap: true,
+                after_cursor: 0,
+                next_cursor: nextCursor,
+                has_more: this._eventLog.length > events.length,
+                events,
+            };
+        }
+
+        const oldest = this._eventLog.length ? this._eventLog[0].cursor : (this.cursor + 1);
+        const gap = after > 0 && this._eventLog.length > 0 && (after + 1) < oldest;
+        const matching = this._eventLog.filter((e) => e.cursor > after);
+        const events = matching.slice(0, safeLimit);
+        const nextCursor = events.length
+            ? events[events.length - 1].cursor
+            : Math.min(after, this.cursor);
+        return {
+            run_id: this.runId,
+            run_changed: false,
+            gap,
+            after_cursor: after,
+            next_cursor: nextCursor,
+            has_more: matching.length > events.length,
+            events,
+        };
+    }
+
+    _resolveOutcomeKind(completionData = {}) {
+        if (completionData.outcome_kind === 'completed' || completionData.outcome_kind === 'reported') {
+            return completionData.outcome_kind;
+        }
+        if (completionData.verified === true) return 'completed';
+        if (completionData.verified === false) return 'reported';
+        if (
+            typeof completionData.score === 'number'
+            && !completionData.mission_end
+            && (completionData.status == null || completionData.status === 'ok')
+        ) {
+            return 'completed';
+        }
+        return 'reported';
+    }
+
+    _evictOldDelegations() {
+        if (this._delegations.size < this._maxDelegations) return;
+        for (const [key, entry] of this._delegations.entries()) {
+            if (entry.status !== 'running') {
+                this._delegations.delete(key);
+                if (entry.task_id && this._taskIdToRequestKey.get(entry.task_id) === key) {
+                    this._taskIdToRequestKey.delete(entry.task_id);
+                }
+                if (this._delegations.size < this._maxDelegations) break;
+            }
+        }
+    }
+
+    _handleDelegatedTask(data, ws = null) {
+        const rawKey = data.requestKey ?? data.request_key;
+        const requestKey = typeof rawKey === 'string' ? rawKey.trim() : '';
+        const goal = typeof data.task === 'string' ? data.task.trim() : '';
+        if (!goal) {
+            const errFrame = this._recordEvent({
+                type: 'error',
+                code: 'EMPTY_TASK',
+                requestKey,
+                error: 'Task must be a non-empty string',
+            });
+            this._sendToClientOrBroadcast(ws, errFrame);
+            return;
+        }
+
+        const gHash = this.goalHash(goal);
+        const prior = this._delegations.get(requestKey);
+        if (prior) {
+            if (prior.goalHash !== gHash) {
+                const errFrame = this._recordEvent({
+                    type: 'error',
+                    code: 'REQUEST_KEY_CONFLICT',
+                    requestKey,
+                    task_id: data.task_id || prior.task_id || undefined,
+                    existing_goal_hash: prior.goalHash,
+                    goal_hash: gHash,
+                    error: `requestKey "${requestKey}" already registered with a different goal`,
+                });
+                this._sendToClientOrBroadcast(ws, errFrame);
+                return;
+            }
+
+            // Same requestKey + same goalHash → convert to status query / attach, do NOT re-run
+            const statusFrame = {
+                type: 'task_status',
+                requestKey,
+                goal_hash: prior.goalHash,
+                task_id: prior.task_id,
+                run_id: prior.run_id,
+                cursor: prior.last_cursor ?? this.cursor,
+                status: prior.status,
+                attached: true,
+                replayed: true,
+                message: prior.terminalFrame ? prior.terminalFrame.message : 'Task is currently running',
+                result: prior.terminalFrame || null,
+            };
+            if (prior.outcome_kind) statusFrame.outcome_kind = prior.outcome_kind;
+            this._sendToClientOrBroadcast(ws, statusFrame);
+            return;
+        }
+
+        this._evictOldDelegations();
+        const taskId = (typeof data.task_id === 'string' && data.task_id) ? data.task_id : `req-${requestKey}`;
+        const accepted = this._recordEvent({
+            type: 'task_accepted',
+            requestKey,
+            goal_hash: gHash,
+            task_id: taskId,
+            status: 'running',
+        });
+        const entry = {
+            requestKey,
+            goal,
+            goalHash: gHash,
+            task_id: taskId,
+            run_id: accepted.run_id,
+            start_cursor: accepted.cursor,
+            last_cursor: accepted.cursor,
+            status: 'running',
+            outcome_kind: null,
+            terminalFrame: null,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+        };
+        this._delegations.set(requestKey, entry);
+        this._taskIdToRequestKey.set(taskId, requestKey);
+        this._sendToClientOrBroadcast(ws, accepted);
+
+        if (this.agent && this.agent._missionEnabled && this.agent.adminMission) {
+            try { this.agent.adminMission.submit({ text: goal, taskId, origin: 'ws', requestKey }); }
+            catch (e) { console.error('adminMission.submit failed:', e); }
+            return;
+        }
+
+        if (this._skillRunning || (this.agent && this.agent.supervised_skill)) {
+            this._interruptRunning(`external task 抢占 ${this._skillRunningName || this.agent.supervised_skill}`);
+        }
+        this.injectMessage(goal, taskId, requestKey);
     }
 
     start() {
@@ -107,18 +329,30 @@ class WSMessageServer {
 
         console.log(`WebSocket server started on ws://0.0.0.0:${this.port}`);
 
-        this.wss.on('connection', (ws) => {
+        this.wss.on('connection', (ws, req) => {
             console.log('WebSocket client connected');
             this.clients.add(ws);
 
             // Send welcome message
             ws.send(JSON.stringify({
                 type: 'connected',
-                message: 'Connected to Mindcraft WebSocket interface'
+                message: 'Connected to Mindcraft WebSocket interface',
+                run_id: this.runId,
+                cursor: this.cursor,
             }));
 
-            // Check if there's a completed task that needs to be reported
-            this.handleReconnection(ws);
+            // Check if client supplied cursor params on upgrade URL or needs legacy completion replay
+            let reconnectOpts = {};
+            try {
+                if (req && typeof req.url === 'string' && req.url.includes('?')) {
+                    const url = new URL(req.url, 'http://localhost');
+                    const qRun = url.searchParams.get('run_id');
+                    const qCursor = url.searchParams.get('after_cursor') ?? url.searchParams.get('cursor');
+                    if (qRun !== null && /^\d+$/.test(qRun)) reconnectOpts.run_id = parseInt(qRun, 10);
+                    if (qCursor !== null && /^\d+$/.test(qCursor)) reconnectOpts.after_cursor = parseInt(qCursor, 10);
+                }
+            } catch (e) {}
+            this.handleReconnection(ws, reconnectOpts);
 
             // Send current inventory if agent is online
             this.sendInitialInventory(ws);
@@ -132,7 +366,7 @@ class WSMessageServer {
 
             ws.on('message', (data) => {
                 try {
-                    this.handleMessage(JSON.parse(data.toString()));
+                    this.handleMessage(JSON.parse(data.toString()), ws);
                 } catch (error) {
                     console.error('Error parsing WebSocket message:', error);
                     ws.send(JSON.stringify({
@@ -155,6 +389,9 @@ class WSMessageServer {
     }
 
     setAgent(agent) {
+        if (this.agent && this.agent !== agent) {
+            this.startNewRun();
+        }
         this.agent = agent;
         console.log(`WebSocket server connected to agent: ${agent.name}`);
 
@@ -516,7 +753,17 @@ class WSMessageServer {
         }
     }
 
-    handleMessage(data) {
+    handleMessage(data, ws = null) {
+        if (data && (data.type === 'resume_events' || data.type === 'sync_events')) {
+            const page = this.getEventsAfter({
+                run_id: data.run_id ?? data.runId ?? null,
+                after_cursor: data.after_cursor ?? data.cursor ?? 0,
+                limit: data.limit,
+            });
+            this._sendToClientOrBroadcast(ws, { type: 'events_replay', ...page });
+            return;
+        }
+
         if (!this.agent) {
             this.broadcast({
                 type: 'error',
@@ -534,7 +781,12 @@ class WSMessageServer {
         } catch (e) { /* incoming chat mirror must never hurt the agent */ }
 
         switch (data.type) {
-            case 'task':
+            case 'task': {
+                const rawRequestKey = data.requestKey ?? data.request_key;
+                if (typeof rawRequestKey === 'string' && rawRequestKey.trim()) {
+                    this._handleDelegatedTask(data, ws);
+                    break;
+                }
                 // Forward optional task_id so we can echo it back on the
                 // matching task_finished frame. The plugin uses that echo
                 // to do explicit ID-based correlation (see plugin
@@ -562,6 +814,7 @@ class WSMessageServer {
                 }
                 this.injectMessage(data.task, data.task_id);
                 break;
+            }
             case 'ping':
                 this.broadcast({
                     type: 'pong'
@@ -800,19 +1053,31 @@ class WSMessageServer {
     //   NEVER touch injectedTaskIdQueue (missions are serialized; the FIFO is a legacy-only concern),
     //   which structurally eliminates every FIFO-desync / wrong-id-echo class. beginMissionTask records
     //   the active mission; finishMission fires EXACTLY ONE task_finished with the passed id.
-    beginMissionTask(text, taskId, origin) {
+    beginMissionTask(text, taskId, origin, requestKey = null) {
         this.currentTask = text;
         this.currentTaskId = (typeof taskId === 'string' && taskId) ? taskId : null;
+        this.currentRequestKey = (typeof requestKey === 'string' && requestKey) ? requestKey : null;
         this.taskStartTime = Date.now();
         this.taskCompleted = false;
         this.lastTaskCompletionTime = null;
         console.log(`🎯 mission begin (${origin || 'ws'}) task_id=${this.currentTaskId || '-'}: ${String(text).slice(0, 80)}`);
     }
-    finishMission(taskId, status, message) {
+    finishMission(taskId, status, message, opts = {}) {
         const id = (typeof taskId === 'string' && taskId) ? taskId : null;
-        this.onTaskCompleted({ status, message, score: null, reason: `mission ${status}`, task_id: id, mission_end: true });
+        this.onTaskCompleted({
+            status,
+            message,
+            score: null,
+            reason: `mission ${status}`,
+            task_id: id,
+            mission_end: true,
+            verified: opts && opts.verified === true,
+            outcome_kind: opts && opts.outcome_kind,
+            requestKey: (opts && opts.requestKey) || this.currentRequestKey || null,
+        });
         this.currentTask = null;
         this.currentTaskId = null;
+        this.currentRequestKey = null;
     }
     // ★2026-07-14 节流回执: AdminMission 无视重复指令时, 用一帧轻量 task_finished(status='duplicate')
     //   给插件收尾该 task_id (静默丢帧会让插件挂到自身超时, 反而诱发更多重发)。刻意不走 onTaskCompleted:
@@ -825,17 +1090,20 @@ class WSMessageServer {
     hasInflightTask() {
         return !!(this.currentTask && !this.taskCompleted);
     }
-    ackDuplicateTask(taskId, message) {
+    ackDuplicateTask(taskId, message, opts = {}) {
         try {
             const payload = {
                 type: 'task_finished',
                 status: 'duplicate',
+                outcome_kind: 'reported',
                 message: String(message || '重复指令已忽略。'),
                 score: null,
                 timestamp: Date.now(),
             };
             if (typeof taskId === 'string' && taskId) payload.task_id = taskId;
-            this.broadcastTaskCompletion(payload);
+            if (opts && typeof opts.requestKey === 'string' && opts.requestKey) payload.requestKey = opts.requestKey;
+            const stamped = this._recordEvent(payload);
+            this.broadcastTaskCompletion(stamped);
         } catch (e) { console.error('ackDuplicateTask failed:', e && e.message || e); }
     }
     // ★2026-07-14 用户令: 游戏内玩家的自然语言聊天(非指令) → 转发给 ws 外部 admin llm。agent 端已按
@@ -855,7 +1123,7 @@ class WSMessageServer {
         } catch (e) { console.error('forwardIngameChat failed:', e && e.message || e); }
     }
 
-    injectMessage(message, taskId) {
+    injectMessage(message, taskId, requestKey = null) {
         if (!message || typeof message !== 'string') {
             this.broadcast({
                 type: 'error',
@@ -897,6 +1165,7 @@ class WSMessageServer {
             this.injectedTaskIdQueue.push(safeTaskId);
             this.currentTask = message;
             this.currentTaskId = safeTaskId;
+            this.currentRequestKey = (typeof requestKey === 'string' && requestKey) ? requestKey : null;
             this.taskStartTime = Date.now();
             this.taskCompleted = false; // Reset completion status for new task
             this.lastTaskCompletionTime = null;
@@ -949,6 +1218,8 @@ class WSMessageServer {
         const taskId = this.injectedTaskIdQueue.shift() || null;
         this.onTaskCompleted({
             status: 'ok',
+            outcome_kind: 'reported',
+            verified: false,
             message: replyText,
             score: null,
             reason: `chat-loop completed: "${taskText.slice(0, 60)}"`,
@@ -956,8 +1227,20 @@ class WSMessageServer {
         });
     }
 
-    // Handle reconnection by checking if there's a completed task to report
-    handleReconnection(ws) {
+    // Handle reconnection by replaying missed events by cursor, or falling back to legacy 30s completion replay
+    handleReconnection(ws, opts = {}) {
+        if (opts && (opts.after_cursor != null || opts.cursor != null)) {
+            const page = this.getEventsAfter({
+                run_id: opts.run_id ?? null,
+                after_cursor: opts.after_cursor ?? opts.cursor ?? 0,
+                limit: opts.limit,
+            });
+            ws.send(JSON.stringify({
+                type: 'events_replay',
+                ...page,
+            }));
+            return;
+        }
         if (this.taskCompleted && this.lastTaskCompletionTime) {
             // If task was completed recently (within last 30 seconds), report it
             const timeSinceCompletion = Date.now() - this.lastTaskCompletionTime;
@@ -970,6 +1253,9 @@ class WSMessageServer {
                 ws.send(JSON.stringify({
                     type: 'task_finished',
                     status: 'ok',
+                    outcome_kind: this._lastTaskOutcomeKind || 'reported',
+                    run_id: this.runId,
+                    cursor: this._lastTaskCompletionCursor ?? this.cursor,
                     message: '上一段动作在你掉线那会儿就跑完了。',
                     timestamp: this.lastTaskCompletionTime,
                     reconnected: true
@@ -1125,23 +1411,44 @@ class WSMessageServer {
         // neither is present, so the plugin's id-mismatch path treats
         // the frame as legacy/un-correlated and falls back to FIFO.
         const taskId = completionData.task_id || this.currentTaskId || null;
+        const outcomeKind = this._resolveOutcomeKind(completionData);
+        const requestKey = completionData.requestKey
+            || (taskId ? this._taskIdToRequestKey.get(taskId) : null)
+            || this.currentRequestKey
+            || null;
         const payload = {
             type: 'task_finished',
             status,
+            outcome_kind: outcomeKind,
             message: messageWithInventory,
             score: completionData.score,
             timestamp: this.lastTaskCompletionTime,
             inventory: inventoryData,
         };
         if (taskId) payload.task_id = taskId;
+        if (requestKey) payload.requestKey = requestKey;
+
+        const stamped = this._recordEvent(payload);
+        this._lastTaskCompletionCursor = stamped.cursor;
+        this._lastTaskOutcomeKind = outcomeKind;
+
+        if (requestKey && this._delegations.has(requestKey)) {
+            const entry = this._delegations.get(requestKey);
+            entry.status = status;
+            entry.outcome_kind = outcomeKind;
+            entry.last_cursor = stamped.cursor;
+            entry.terminalFrame = stamped;
+            entry.updatedAt = Date.now();
+        }
 
         // Broadcast to all connected clients with retry mechanism
-        this.broadcastTaskCompletion(payload);
+        this.broadcastTaskCompletion(stamped);
 
         // Once the completion is on the wire, the in-flight WS task is
         // resolved — clear currentTaskId so a stale/late frame doesn't
         // re-use the same id and confuse the plugin.
         this.currentTaskId = null;
+        this.currentRequestKey = null;
 
         console.log('Task completion broadcasted to all WebSocket clients');
     }
@@ -1399,6 +1706,10 @@ class WSMessageServer {
     }
 
     broadcast(data) {
+        if (data && typeof data === 'object' && this._isCursorEventType(data.type)
+            && !(Number.isInteger(data.run_id) && Number.isInteger(data.cursor))) {
+            data = this._recordEvent(data);
+        }
         // ★2026-07-07 用户令: 每条对外(→外部 LLM)的 WS 消息原文都镜像进公屏 chat, 供肉眼 debug
         //   ('▶'=出站, 对应 handleMessage 里 '◀'=入站)。用户令: 公屏只留「可读往来」——
         //   ◀命令 / ▶命令结果(skill_result/cancel_result/task_finished) / log(agent 叙述) / error /
@@ -1471,4 +1782,4 @@ class WSMessageServer {
 const pluginWsPort = parseInt(process.env.NEKO_PLUGIN_WS_PORT, 10) || 48909;
 const wsServer = new WSMessageServer(pluginWsPort);
 
-export { wsServer };
+export { wsServer, WSMessageServer };
