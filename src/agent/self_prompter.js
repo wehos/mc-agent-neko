@@ -25,6 +25,7 @@ export class SelfPrompter {
         }
         this.state = ACTIVE;
         this.prompt = prompt;
+        try { this.agent?.runtimeGuards?.resetGoal?.(prompt); } catch (_) {}
         this.startLoop();
     }
 
@@ -75,10 +76,40 @@ export class SelfPrompter {
                 await new Promise(r => setTimeout(r, this.cooldown));
                 continue;
             }
+            const budgetClose = this.agent?.runtimeGuards?.stepGoal?.(this.prompt) || null;
+            if (budgetClose) {
+                console.warn(`[runtimeGuards] Goal budget reached: ${budgetClose}`);
+                if (this.owner) {
+                    this.loop_active = false;
+                    this.interrupt = false;
+                    try { await this.owner.onNoProgress(); } catch (e) { console.error('onNoProgress error:', e); }
+                    return;
+                }
+                this.state = STOPPED;
+                break;
+            }
             const msg = `You are self-prompting with the goal: '${this.prompt}'. Your next response MUST contain a command with this syntax: !commandName. Respond:`;
 
             let used_command = await this.agent.handleMessage('system', msg, -1);
             if (!used_command) {
+                // ★DSH decisionReviewNotice 有界纠偏: 自主回合只回文字没发 !command 时，
+                //   在同一目标内最多给一次结构化纠偏提示，而不是立刻计入放弃。
+                const guards = this.agent?.runtimeGuards;
+                if (guards && !this.interrupt) {
+                    const reviewRes = guards.onAutonomousTurnNoCommand({
+                        goalId: this.prompt,
+                        responseText: this.agent._lastTurnResponseText || '',
+                    });
+                    if (reviewRes?.repairNotice && !this.interrupt) {
+                        used_command = await this.agent.handleMessage('system', reviewRes.repairNotice, -1);
+                        if (used_command) {
+                            no_command_count = 0;
+                            try { guards.noopRounds?.reset?.(); guards.retryEvidence?.clearDecisionReview?.(); } catch (_) {}
+                            await new Promise(r => setTimeout(r, this.cooldown));
+                            continue;
+                        }
+                    }
+                }
                 no_command_count++;
                 if (no_command_count >= MAX_NO_COMMAND) {
                     if (this.owner) {
@@ -102,6 +133,7 @@ export class SelfPrompter {
             }
             else {
                 no_command_count = 0;
+                try { this.agent?.runtimeGuards?.noopRounds?.reset?.(); } catch (_) {}
                 await new Promise(r => setTimeout(r, this.cooldown));
             }
         }

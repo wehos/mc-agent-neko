@@ -1,0 +1,465 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+    WAKE_DEFAULT,
+    WAKE_ACTIVE_GOAL,
+    configuredWake,
+    classifyWake,
+    classifyWakeFallback,
+    ChatGuard,
+    NoopRounds,
+    MovementProgress,
+    GoalProgressGuard,
+    RetryEvidenceContext,
+    decisionReviewNotice,
+    observationDigest,
+    RuntimeGuards,
+} from '../src/agent/runtime_guards.js';
+import { SelfPrompter } from '../src/agent/self_prompter.js';
+
+// ── 1. Event-tiered wake classification ──────────────────────────────────────
+
+test('classifyWake classifies whisper, mention, chat-other, self, system, danger, connection, task, goal', () => {
+    assert.equal(classifyWake, classifyWakeFallback);
+    const opts = { selfNames: ['Neko'], wakeOn: WAKE_DEFAULT };
+
+    assert.deepEqual(
+        classifyWake({ type: 'mc.chat', text: '[MC 私聊] Alice: hi', meta: { uname: 'Alice' } }, opts),
+        { wake: true, category: 'whisper' }
+    );
+    assert.deepEqual(
+        classifyWake({ type: 'mc.chat', text: '[MC 私聊发出] hi', meta: { uname: 'Neko' } }, opts),
+        { wake: false, category: 'self' }
+    );
+    assert.deepEqual(
+        classifyWake({ type: 'mc.chat', text: 'Neko come here', meta: { uname: 'Alice' } }, opts),
+        { wake: true, category: 'mention' }
+    );
+    assert.deepEqual(
+        classifyWake({ type: 'mc.chat', text: 'hello everyone', meta: { uname: 'Alice' } }, opts),
+        { wake: true, category: 'chat-other' }
+    );
+    assert.deepEqual(
+        classifyWake({ type: 'mc.chat', text: 'hello', meta: { uname: 'Neko' } }, opts),
+        { wake: false, category: 'self' }
+    );
+    assert.deepEqual(
+        classifyWake({ type: 'mc.chat', text: 'Server saved' }, opts),
+        { wake: false, category: 'system' }
+    );
+    assert.deepEqual(
+        classifyWake({ type: 'mc.event', trigger: 'flush', text: '角色生命值告急：生命 4/20' }, opts),
+        { wake: true, category: 'danger' }
+    );
+    assert.deepEqual(
+        classifyWake({ type: 'mc.kicked', text: 'kicked' }, opts),
+        { wake: true, category: 'connection' }
+    );
+    assert.deepEqual(
+        classifyWake({ type: 'mc.task', text: 'dig' }, opts),
+        { wake: false, category: 'task' }
+    );
+    assert.deepEqual(
+        classifyWake({ type: 'mc.task', text: 'dig' }, { ...opts, wakeOn: WAKE_ACTIVE_GOAL }),
+        { wake: true, category: 'task' }
+    );
+    assert.deepEqual(
+        classifyWake({ type: 'mc.goal.updated', text: 'goal' }, { ...opts, wakeOn: WAKE_ACTIVE_GOAL }),
+        { wake: true, category: 'goal' }
+    );
+    assert.deepEqual(
+        classifyWake({ type: 'mc.event', contextDelivery: 'archive-only', text: '生命 2/20' }, opts),
+        { wake: false, category: 'piggyback' }
+    );
+});
+
+test('configuredWake honors publicChat false/true overrides', () => {
+    const noPublic = configuredWake(WAKE_DEFAULT, { publicChat: false });
+    assert.ok(!noPublic.includes('chat-other'));
+    assert.ok(noPublic.includes('mention'));
+
+    const withPublic = configuredWake(['whisper', 'danger'], { publicChat: true });
+    assert.ok(withPublic.includes('chat-other'));
+});
+
+// ── 2. ChatGuard rate limiting & send-failure refund ─────────────────────────
+
+test('ChatGuard enforces maxPublicLines, goodbye reservation, minIntervalMs, and refund()', () => {
+    let clock = 10000;
+    const guard = new ChatGuard(
+        { maxPublicLines: 3, minIntervalMs: 5000, goodbye: '下线啦' },
+        () => clock
+    );
+
+    // Server commands are not metered as public speech
+    assert.equal(guard.checkMessage('/login secret'), null);
+    assert.equal(guard.checkMessage('/skin clear'), null);
+    assert.equal(guard.sent, 0);
+
+    // /say and ordinary text ARE metered
+    assert.equal(guard.checkMessage('你好呀'), null);
+    assert.equal(guard.sent, 1);
+
+    // Too soon (< 5000ms) -> refused
+    clock += 2000;
+    const tooFast = guard.checkMessage('第二句');
+    assert.match(tooFast, /不足 5 秒/);
+    assert.equal(guard.sent, 1);
+
+    // After interval -> admitted, then simulate send failure -> refund() restores budget & last timestamp
+    clock += 4000;
+    assert.equal(guard.checkMessage('/say 测试广播'), null);
+    assert.equal(guard.sent, 2);
+    guard.refund();
+    assert.equal(guard.sent, 1);
+
+    // Because last was restored to 10000 and clock is 16000, immediate retry succeeds
+    assert.equal(guard.checkMessage('重试成功'), null);
+    assert.equal(guard.sent, 2);
+
+    // 3rd line blocked because 1 line is reserved for goodbye (allowed = 3 - 1 = 2)
+    clock += 6000;
+    const capped = guard.checkMessage('超出上限');
+    assert.match(capped, /上限（2 句/);
+
+    // Goodbye slot still available once
+    assert.equal(guard.takeGoodbye(), '下线啦');
+    assert.equal(guard.takeGoodbye(), null);
+});
+
+test('ChatGuard.check supports DSH-style _do batch steps', () => {
+    let clock = 1000;
+    const guard = new ChatGuard({ maxPublicLines: 1, minIntervalMs: 0 }, () => clock);
+    assert.equal(guard.check('mc_do', { steps: [{ skill: 'chat', text: '/tp 0 64 0' }] }), null);
+    assert.equal(guard.check('mc_do', { steps: [{ skill: 'chat', text: 'hello' }] }), null);
+    assert.ok(guard.check('mc_do', { steps: [{ skill: 'chat', text: 'again' }] }));
+});
+
+// ── 3. NoopRounds, GoalProgressGuard, RetryEvidenceContext ───────────────────
+
+test('NoopRounds tracks consecutive non-action rounds and resets on tool call', () => {
+    const noop = new NoopRounds(3, (name) => name !== 'chat');
+    assert.equal(noop.end(), false); // 1
+    assert.equal(noop.end(), false); // 2
+    noop.call('chat'); // ignored by filter
+    assert.equal(noop.end(), true);  // 3 -> limit reached
+    noop.call('collectBlocks');
+    assert.equal(noop.end(), false); // reset to 0
+    assert.equal(noop.streak, 0);
+});
+
+test('GoalProgressGuard detects repetitive movement, repeated observations, and call budget', () => {
+    const progress = new MovementProgress({ window: 3, radius: 24, cellSize: 16 });
+    const guard = new GoalProgressGuard({ progress, maxCalls: 5, closeAfter: 5 });
+    const goal = { id: 'mine-iron', phase: 'active' };
+
+    // Movement within small radius: 3rd step triggers notice, 5th triggers close
+    let v = {};
+    for (let i = 0; i < 3; i++) {
+        v = guard.action(goal, [{ skill: 'goToCoordinates', at: [10 + i, 64, 10] }]);
+    }
+    assert.ok(v.notice, 'expected repetitive movement notice at window=3');
+    assert.equal(v.close, undefined);
+
+    guard.action(goal, [{ skill: 'goToCoordinates', at: [11, 64, 11] }]);
+    v = guard.action(goal, [{ skill: 'goToCoordinates', at: [12, 64, 11] }]);
+    assert.ok(v.close, 'expected close at closeAfter=5');
+
+    // Non-movement work resets movement streak
+    const afterWork = guard.action(goal, [{ skill: 'collectBlocks', at: [12, 64, 11] }]);
+    assert.deepEqual(afterWork, {});
+
+    // Repeated observation digests trigger look notice
+    const d1 = observationDigest('Inventory: 3 oak_log, 2 dirt');
+    const d2 = observationDigest('Inventory: 5 oak_log, 1 dirt');
+    assert.equal(d1, d2, 'observationDigest should normalize numbers');
+
+    guard.observe(goal, 'HP 20, pos 10 64 10');
+    guard.observe(goal, 'HP 19, pos 11 64 10');
+    guard.observe(goal, 'HP 18, pos 12 64 10');
+    const obsVerdict = guard.observe(goal, 'HP 17, pos 13 64 10');
+    assert.ok(obsVerdict.notice, 'expected repeated observation notice');
+
+    // Call budget
+    for (let i = 0; i < 5; i++) assert.equal(guard.step(goal), null);
+    assert.match(guard.step(goal), /per-goal call budget/);
+});
+
+test('RetryEvidenceContext tracks failed commands, readOnly repeats, decisionReview, and TTL', () => {
+    let clock = 1000;
+    const ctx = new RetryEvidenceContext({ now: () => clock, ttlMs: 5000 });
+    assert.equal(ctx.snapshot(), null);
+
+    ctx.recordCommandOutcome({ goalId: 'g1', command: '!collectBlocks', rawCommand: '!collectBlocks("iron_ore", 3)', output: 'Could not find iron_ore nearby', posKey: '0,64,0' });
+    ctx.recordCommandOutcome({ goalId: 'g1', command: '!collectBlocks', rawCommand: '!collectBlocks("iron_ore", 3)', output: 'Could not find iron_ore nearby', posKey: '0,64,0' });
+    const snap = ctx.snapshot();
+    assert.ok(snap);
+    assert.equal(snap.evidence.length, 1);
+    assert.equal(snap.evidence[0].attempts, 2);
+    assert.equal(snap.evidence[0].phase, 'blocked');
+
+    // Recording a no-command round attaches decisionReview.priority
+    ctx.recordNoCommandRound({ goalId: 'g1', streak: 1, responseText: '好的我去挖矿' });
+    const snap2 = ctx.snapshot();
+    assert.equal(snap2.decisionReview.priority.protocol, 'agent-mc-decision-review/v1');
+    assert.equal(snap2.decisionReview.priority.reviewNeeded, true);
+
+    // Fresh successful command with different output clears failure & decisionReview
+    ctx.recordCommandOutcome({ goalId: 'g1', command: '!collectBlocks', rawCommand: '!collectBlocks("iron_ore", 3)', output: 'Collected 3 iron_ore', ok: true, posKey: '5,60,0' });
+    assert.equal(ctx.snapshot(), null);
+
+    // TTL expiration
+    ctx.recordCommandOutcome({ goalId: 'g1', command: '!stats', output: 'HP 20', posKey: '5,60,0' });
+    assert.ok(ctx.snapshot());
+    clock += 6000;
+    assert.equal(ctx.snapshot(), null);
+});
+
+// ── 4. decisionReviewNotice & SelfPrompter bounded correction ────────────────
+
+test('decisionReviewNotice formats structured review payload', () => {
+    const notice = decisionReviewNotice({ protocol: 'agent-mc-decision-review/v1', noToolRounds: 1 });
+    assert.match(notice, /自主回合行动核验/);
+    assert.match(notice, /!command/);
+    assert.match(notice, /"noToolRounds":1/);
+});
+
+test('SelfPrompter issues ONE bounded decisionReviewNotice repair on text-only turn, then resumes if repaired', async () => {
+    const messages = [];
+    let callCount = 0;
+    const guards = new RuntimeGuards({ maxRepairsPerGoal: 1, noopLimit: 3 });
+
+    const fakeAgent = {
+        supervised_skill: false,
+        runtimeGuards: guards,
+        _lastTurnResponseText: '我准备去砍树了',
+        actions: { stop: async () => {} },
+        openChat: () => {},
+        isIdle: () => true,
+        handleMessage: async (_src, msg) => {
+            messages.push(msg);
+            callCount++;
+            // Turn 1: text-only (no command)
+            if (callCount === 1) return false;
+            // Turn 2: bounded repair prompt -> model emits a command!
+            if (callCount === 2) {
+                sp.interrupt = true; // stop after verifying repair succeeded
+                return true;
+            }
+            return true;
+        },
+    };
+
+    const sp = new SelfPrompter(fakeAgent);
+    sp.cooldown = 1;
+    sp.prompt = '砍 5 棵橡树';
+    sp.state = 1;
+    await sp.startLoop();
+
+    assert.equal(messages.length, 2);
+    assert.match(messages[0], /You are self-prompting with the goal/);
+    assert.match(messages[1], /自主回合行动核验/);
+});
+
+test('SelfPrompter bounds decisionReviewNotice to maxRepairsPerGoal and escalates to owner.onNoProgress', async () => {
+    const messages = [];
+    let onNoProgressCalled = 0;
+    const guards = new RuntimeGuards({ maxRepairsPerGoal: 1, noopLimit: 3 });
+
+    const fakeAgent = {
+        supervised_skill: false,
+        runtimeGuards: guards,
+        _lastTurnResponseText: '好的收到',
+        actions: { stop: async () => {} },
+        openChat: () => {},
+        isIdle: () => true,
+        handleMessage: async (_src, msg) => {
+            messages.push(msg);
+            return false; // persistently refuses to emit !command
+        },
+    };
+
+    const sp = new SelfPrompter(fakeAgent);
+    sp.cooldown = 1;
+    sp.prompt = '挖 3 块铁矿';
+    sp.state = 1;
+    sp.owner = {
+        onNoProgress: async () => { onNoProgressCalled++; },
+    };
+    await sp.startLoop();
+
+    // 3 normal self-prompts + exactly 1 bounded repair = 4 handleMessage calls total
+    const repairCalls = messages.filter(m => m.includes('自主回合行动核验'));
+    assert.equal(repairCalls.length, 1, 'must issue at most 1 bounded repair per goal');
+    assert.equal(messages.length, 4);
+    assert.equal(onNoProgressCalled, 1, 'must hand off to owner.onNoProgress after MAX_NO_COMMAND');
+});
+
+// ── 5. Cross-package contracts & Agent integration ───────────────────────────
+
+test('Agent.openChat enforces ChatGuard, refunds on send failure, and honors bypassRateLimit', async () => {
+    const { readFileSync } = await import('node:fs');
+    const vm = await import('node:vm');
+    const agentUrl = new URL('../src/agent/agent.js', import.meta.url);
+    const source = readFileSync(agentUrl, 'utf8')
+        .replace(/^import .*;\r?\n/gm, '')
+        .replace('export class Agent', 'class Agent');
+    const context = vm.createContext({
+        console, setTimeout, clearTimeout, Date,
+        process: { env: {} },
+        settings: { only_chat_with: [], speak: false, chat_ingame: true },
+        handleTranslation: async (m) => m,
+        containsCommand: () => null,
+        sendOutputToServer: () => {},
+        wsServer: { broadcastAgentResponse: () => {} },
+    });
+    new vm.Script(`${source}\nglobalThis.TestAgent = Agent;`, { filename: agentUrl.pathname }).runInContext(context);
+
+    let clock = 10000;
+    const sent = [];
+    let shouldThrow = false;
+    const agent = Object.create(context.TestAgent.prototype);
+    agent.name = 'Neko';
+    agent.prompter = { profile: {} };
+    agent.runtimeGuards = new RuntimeGuards({ now: () => clock, chat: { maxPublicLines: 2, minIntervalMs: 5000 } });
+    agent.bot = {
+        chat: (msg) => {
+            if (shouldThrow) throw new Error('socket closed');
+            sent.push(msg.trim());
+        },
+    };
+
+    // 1st send succeeds
+    await agent.openChat('第一句');
+    assert.deepEqual(sent, ['第一句']);
+    assert.equal(agent.runtimeGuards.chatGuard.sent, 1);
+
+    // 2nd send within 5s is suppressed by ChatGuard
+    clock += 1000;
+    await agent.openChat('太快了');
+    assert.deepEqual(sent, ['第一句']);
+    assert.equal(agent.runtimeGuards.chatGuard.sent, 1);
+
+    // Critical announcement with bypassRateLimit goes through even during cooldown
+    await agent.openChat('我死了……这就重生。', { bypassRateLimit: true });
+    assert.deepEqual(sent, ['第一句', '我死了……这就重生。']);
+    assert.equal(agent.runtimeGuards.chatGuard.sent, 1);
+
+    // After interval, send throws -> ChatGuard.refund() restores budget
+    clock += 5000;
+    shouldThrow = true;
+    await agent.openChat('断线失败的一句');
+    assert.equal(agent.runtimeGuards.chatGuard.sent, 1, 'failed bot.chat must refund ChatGuard budget');
+
+    // Immediate retry succeeds because refund restored both sent and last timestamp
+    shouldThrow = false;
+    await agent.openChat('重发成功');
+    assert.deepEqual(sent, ['第一句', '我死了……这就重生。', '重发成功']);
+    assert.equal(agent.runtimeGuards.chatGuard.sent, 2);
+});
+
+test('Agent.handleMessage passes { retryEvidence } only when present and safely uses history.pinConstraint?.()', async () => {
+    const { readFileSync } = await import('node:fs');
+    const vm = await import('node:vm');
+    const agentUrl = new URL('../src/agent/agent.js', import.meta.url);
+    const source = readFileSync(agentUrl, 'utf8')
+        .replace(/^import .*;\r?\n/gm, '')
+        .replace('export class Agent', 'class Agent');
+    const context = vm.createContext({
+        console, setTimeout, clearTimeout, Date,
+        process: { env: { DEBUG_CHAT: '0' } },
+        settings: { max_commands: 1, show_command_syntax: 'none', only_chat_with: [], speak: false, chat_ingame: false },
+        handleTranslation: async (m) => m,
+        handleEnglishTranslation: async (m) => m,
+        containsCommand: () => null,
+        commandExists: () => false,
+        convoManager: { isOtherAgent: () => false, responseScheduledFor: () => false, inConversation: () => false },
+        sendOutputToServer: () => {},
+        wsServer: { broadcastAgentResponse: () => {}, markChatTaskComplete: () => {} },
+    });
+    new vm.Script(`${source}\nglobalThis.TestAgent = Agent;`, { filename: agentUrl.pathname }).runInContext(context);
+
+    const promptCalls = [];
+    const pinned = [];
+    const agent = Object.create(context.TestAgent.prototype);
+    agent.name = 'Neko';
+    agent.shut_up = false;
+    agent.supervised_skill = false;
+    agent._missionEnabled = false;
+    agent.bot = { modes: { flushBehaviorLog: () => '' }, chat: () => {} };
+    agent.self_prompter = { isActive: () => false, shouldInterrupt: () => false };
+    agent.checkTaskDone = async () => false;
+    agent.runtimeGuards = new RuntimeGuards();
+    agent.history = {
+        add: async () => {},
+        save: () => {},
+        getHistory: () => [{ role: 'user', content: 'hi' }],
+        pinConstraint: (t) => pinned.push(t),
+    };
+    agent.prompter = {
+        profile: {},
+        promptConvo: async (...args) => { promptCalls.push(args); return '收到'; },
+    };
+
+    // Case 1: no retryEvidence -> 1-arg promptConvo(history), pinConstraint called
+    await agent.handleMessage('admin', '原地放工作台，不要挖');
+    assert.equal(promptCalls.length, 1);
+    assert.equal(promptCalls[0].length, 1, 'no retryEvidence should call 1-arg promptConvo');
+    assert.deepEqual(pinned, ['原地放工作台，不要挖']);
+
+    // Case 2: retryEvidence present -> 2-arg promptConvo(history, { retryEvidence })
+    agent.runtimeGuards.retryEvidence.recordCommandOutcome({
+        goalId: 'g1', command: '!collectBlocks', rawCommand: '!collectBlocks("oak_log", 5)',
+        output: 'Could not find oak_log', posKey: '0,64,0',
+    });
+    delete agent.history.pinConstraint; // verify optional chaining works when pinConstraint is absent
+    await agent.handleMessage('admin', '再试一次');
+    assert.equal(promptCalls.length, 2);
+    assert.equal(promptCalls[1].length, 2);
+    assert.ok(promptCalls[1][1].retryEvidence);
+    assert.equal(promptCalls[1][1].retryEvidence.evidence.length, 1);
+});
+
+test('Cross-package: RuntimeGuards retryEvidence is consumed by EvidenceReflection (decisionReview & readOnly)', async () => {
+    const { EvidenceReflection } = await import('../src/models/evidence_reflection.js');
+    let saved = null;
+    const guards = new RuntimeGuards({ noopLimit: 3, maxRepairsPerGoal: 1 });
+    const reflection = new EvidenceReflection(
+        { enabled: true, effort: 'low', attempts: 3, minIntervalMs: 1000, minRequests: 1 },
+        { write: (s) => { saved = s; } }
+    );
+
+    // 1) Channel 2: 3 consecutive autonomous no-command rounds trigger EvidenceReflection
+    guards.onAutonomousTurnNoCommand({ goalId: 'mine-iron', responseText: '好的我去挖' });
+    guards.onAutonomousTurnNoCommand({ goalId: 'mine-iron', responseText: '这就去挖' });
+    guards.onAutonomousTurnNoCommand({ goalId: 'mine-iron', responseText: '马上挖' });
+
+    const snap1 = guards.getRetryEvidence();
+    assert.equal(snap1.decisionReview.priority.toolsAvailable, 1);
+    const decisionPick = reflection.selectThinking('off', snap1);
+    assert.equal(decisionPick.selected, true);
+    assert.equal(decisionPick.thinkingOverride, 'low');
+    assert.equal(decisionPick.reason, 'repeated-autonomous-replies-without-tool-calls');
+
+    // 2) Channel 3: 3 repeated unchanged readOnly queries have 64-hex selectorHash + revision and trigger EvidenceReflection
+    const guards2 = new RuntimeGuards();
+    let saved2 = null;
+    const reflection2 = new EvidenceReflection(
+        { enabled: true, effort: 'low', attempts: 3, minIntervalMs: 1000, minRequests: 1 },
+        { write: (s) => { saved2 = s; } }
+    );
+    for (let i = 0; i < 3; i++) {
+        guards2.onCommandExecuted({ goalId: 'check', commandName: '!stats', output: `HP ${20 - i}, food 20`, pos: { x: 0, y: 64, z: 0 } });
+    }
+    const snap2 = guards2.getRetryEvidence();
+    const ro = snap2.evidence.find(e => e.kind === 'readOnly');
+    assert.match(ro.selectorHash, /^[a-f0-9]{64}$/);
+    assert.match(ro.revision, /^[a-f0-9]{64}$/);
+
+    const roPick = reflection2.selectThinking('off', snap2);
+    assert.equal(roPick.selected, true);
+    assert.equal(roPick.thinkingOverride, 'low');
+    assert.equal(roPick.reason, 'repeated-unchanged-read-only-result');
+    assert.equal(saved2.readsSeen.length, 1);
+    assert.match(saved2.readsSeen[0], /^[A-Za-z0-9._:-]{1,160}:read-only:[a-f0-9]{64}:[a-f0-9]{64}$/);
+});

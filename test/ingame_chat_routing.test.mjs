@@ -59,7 +59,7 @@ test('@neko chat is submitted as a highest-priority admin mission', () => {
     agent._routeIngameChat(PLAYER, '  @neko build a shelter', CHAT_JSON, []);
 
     assert.deepEqual(plain(submissions), [{
-        text: 'build a shelter',
+        text: `[玩家 ${PLAYER} 说] build a shelter`,
         taskId: null,
         origin: 'chat',
     }]);
