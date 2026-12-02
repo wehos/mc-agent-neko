@@ -44,6 +44,7 @@ import { installFallProbe } from './framework/fall_probe.js';
 import { DESCENT_MIN_HP } from './framework/food_floor.js';
 import { decisionOwnsNightMining, pickFirstNotCooled, shelterOwnsBody } from './framework/night_owner.js';
 import { recordSightings } from './framework/animal_sightings.js';
+import { isSafeStepAhead, isHazardBlock, UNSTICK_AFTER_MS } from './reflex_precheck.js';
 
 const FAMINE_FOOD_RE = /cooked_|_bread|^bread$|apple|golden_apple|carrot|potato|beef|porkchop|chicken|mutton|cod|salmon|melon_slice|sweet_berries|_stew|rabbit|baked_|rotten_flesh|spider_eye/;
 const NORMAL_FOOD_RE = /cooked_|_bread|^bread$|apple|golden_apple|carrot|potato|beef|porkchop|chicken|mutton|cod|salmon|melon_slice|sweet_berries|_stew|rabbit|baked_/;
@@ -2847,6 +2848,7 @@ const modes_list = [
         stuck_time: 0,
         last_time: Date.now(),
         max_stuck_time: 20,
+        proven_stuck_ms: UNSTICK_AFTER_MS,
         prev_dig_block: null, // legacy reset slot kept for mode-state compatibility
         rb_anchor: null,
         rb_prevPos: null,
@@ -3105,7 +3107,7 @@ const modes_list = [
                     const solid = (b) => b && b.boundingBox === 'block';
                     const PASSABLE = new Set(['air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern', 'large_fern', 'dead_bush', 'snow']);
                     const open = (b) => !b || b.boundingBox === 'empty' || PASSABLE.has(b.name || '');
-                    const bad = (b) => b && /water|lava|fire|cactus|magma/.test(b.name || '');
+                    const bad = (b) => isHazardBlock(b) || !!(b && /magma/.test(b.name || ''));
                     const stationStep = (b) => b && /crafting_table|furnace|blast_furnace|smoker|chest|barrel|bed|anvil|enchanting_table|grindstone|stonecutter|loom|cartography_table|smithing_table|fletching_table|lectern|composter/i.test(b.name || '');
                     const hasPick = () => bot.inventory && bot.inventory.items().some(it => /_pickaxe$/.test(it.name || ''));
                     const clearableStepRoof = (b) => {
@@ -3114,7 +3116,7 @@ const modes_list = [
                         const stony = /stone|deepslate|andesite|diorite|granite|tuff|_ore$|cobble/.test(b.name || '');
                         return !stony || hasPick();
                     };
-                    const isStepLikeNow = () => solid(frontFoot) && open(frontHead) && open(frontAbove) && open(ownHead) && !stationStep(frontFoot) && !bad(frontFoot) && !bad(frontHead) && !bad(frontAbove);
+                    const isStepLikeNow = () => solid(frontFoot) && open(frontHead) && open(frontAbove) && open(ownHead) && !stationStep(frontFoot) && !bad(frontFoot) && !bad(frontHead) && !bad(frontAbove) && isSafeStepAhead({ ahead: frontHead, aheadHead: frontAbove, aheadBelow: frontFoot });
                     if (!isStepLikeNow()) {
                         for (const c of candidates) {
                             dx = c.dx; dz = c.dz; dirSource = c.source;
@@ -3150,7 +3152,7 @@ const modes_list = [
                         if (!open(frontHead)) return 'target-foot-blocked';
                         if (!open(frontAbove)) return 'target-head-blocked';
                         if (!open(ownHead)) return 'own-head-blocked';
-                        if (bad(frontFoot) || bad(frontHead) || bad(frontAbove)) return 'hazard';
+                        if (bad(frontFoot) || bad(frontHead) || bad(frontAbove) || !isSafeStepAhead({ ahead: frontHead, aheadHead: frontAbove, aheadBelow: frontFoot })) return 'hazard';
                         return null;
                     };
                     const skipReason = stepSkipReason();
@@ -3306,7 +3308,8 @@ const modes_list = [
                                     });
                                 }
                                 if (!(solid(freshStep) && open(freshFoot) && open(freshHead) && open(freshOwnHead) && open(freshOwnAbove))
-                                    || stationStep(freshStep) || bad(freshStep) || bad(freshFoot) || bad(freshHead)) {
+                                    || stationStep(freshStep) || bad(freshStep) || bad(freshFoot) || bad(freshHead)
+                                    || !isSafeStepAhead({ ahead: freshFoot, aheadHead: freshHead, aheadBelow: freshStep })) {
                                     motionLog('step_edge.skip', {
                                         reason: stationStep(freshStep) ? 'functional-station-before-press' : 'stale-or-invalid-before-press',
                                         dir: [dx, dz],
@@ -3391,7 +3394,9 @@ const modes_list = [
                                     const hasPick2 = () => bot.inventory.items().some(it => /_pickaxe$/.test(it.name || ''));
                                     const canNotch = step2 && step2.boundingBox === 'block'
                                         && below2 && below2.boundingBox === 'block'
-                                        && !/bedrock|water|lava|fire|cactus|magma/.test(step2.name || '')
+                                        && !/bedrock|magma/.test(step2.name || '')
+                                        && !isHazardBlock(step2)
+                                        && !isHazardBlock(below2)
                                         && (!stonyStep || hasPick2());
                                     if (canNotch) {
                                         notch = {
@@ -3414,16 +3419,20 @@ const modes_list = [
                                             const afterStep = bot.blockAt(t2);
                                             notch.after = blockName(afterStep);
                                             if (!afterStep || afterStep.boundingBox !== 'block') {
-                                                try { await bot.lookAt(t2.offset(0.5, 1.25, 0.5), true); } catch (e) {}
-                                                bot.setControlState('sprint', false);
-                                                bot.setControlState('jump', false);
-                                                bot.setControlState('forward', true);
-                                                await new Promise(r => setTimeout(r, 520));
-                                                try { bot.clearControlStates(); } catch (e) {}
-                                                await new Promise(r => setTimeout(r, 120));
-                                                end = bot.entity.position.clone();
-                                                ok = Math.hypot(end.x - (t2.x + 0.5), end.z - (t2.z + 0.5)) < 0.95
-                                                    && end.y >= start.y - 0.35;
+                                                if (!isSafeStepAhead(bot, dx, dz)) {
+                                                    notch.unsafeAhead = true;
+                                                } else {
+                                                    try { await bot.lookAt(t2.offset(0.5, 1.25, 0.5), true); } catch (e) {}
+                                                    bot.setControlState('sprint', false);
+                                                    bot.setControlState('jump', false);
+                                                    bot.setControlState('forward', true);
+                                                    await new Promise(r => setTimeout(r, 520));
+                                                    try { bot.clearControlStates(); } catch (e) {}
+                                                    await new Promise(r => setTimeout(r, 120));
+                                                    end = bot.entity.position.clone();
+                                                    ok = Math.hypot(end.x - (t2.x + 0.5), end.z - (t2.z + 0.5)) < 0.95
+                                                        && end.y >= start.y - 0.35;
+                                                }
                                             }
                                             notch.ok = ok;
                                         } catch (e) {
