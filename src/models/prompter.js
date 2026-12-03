@@ -14,6 +14,130 @@ import { getProvider, listProviders } from './providers.js';
 import { stripThink } from '../utils/think.js';
 import { dataPath } from '../utils/paths.js';
 import { withTimeout, EMBED_TIMEOUT_MS } from '../utils/timeout.js';
+import { EvidenceReflection } from './evidence_reflection.js';
+
+const STATIC_PLACEHOLDERS = ['$COMMAND_DOCS', '$CODE_DOCS', '$EXAMPLES'];
+const DYNAMIC_PLACEHOLDERS = ['$SELF_PROMPT', '$MEMORY', '$STATS', '$INVENTORY'];
+const OFF_THINKING_VALUES = new Set(['off', 'none', 'disabled', 'false', '0']);
+
+function isNonOffString(val) {
+    return typeof val === 'string' && val.trim().length > 0 && !OFF_THINKING_VALUES.has(val.trim().toLowerCase());
+}
+
+function hasActiveThinkingConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') return false;
+    const budget = cfg.thinkingBudget ?? cfg.thinking_budget;
+    if (typeof budget === 'number' && Number.isFinite(budget)) {
+        // Gemini: 0 = 显式关闭，>0 = 指定预算，-1 = 动态思考
+        return budget !== 0;
+    }
+    const level = cfg.thinkingLevel ?? cfg.thinking_level;
+    if (typeof level === 'string') {
+        return isNonOffString(level);
+    }
+    if (cfg.includeThoughts === true || cfg.include_thoughts === true) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * 检测模型 params 中是否显式设置了非关闭的原生思考/推理参数。
+ * 若用户通过 params 显式开启或指定了思考深度（例如 reasoning.effort: 'high'、
+ * reasoning_effort: 'high'、thinking: { type: 'enabled' } / true、enable_thinking: true、
+ * thinking_budget 非 0、thinkingConfig / generationConfig.thinkingConfig 等），
+ * 则视为用户已显式配置思考档位，自动反思不得覆盖或降级。
+ *
+ * 注意：_model_map.js 为 thinking='off' 注入的关闭参数（reasoning.effort: 'none'、
+ * reasoning_effort: 'none'、thinking: { type: 'disabled' }、enable_thinking: false、
+ * thinkingBudget: 0 等）必须判定为 false，不能误拦截正常反思。
+ *
+ * @param {object|null|undefined} params
+ * @param {number} [depth=0]
+ * @returns {boolean}
+ */
+export function hasExplicitThinkingParams(params, depth = 0) {
+    if (!params || typeof params !== 'object' || depth > 2) return false;
+
+    // 1. OpenAI Responses / OpenRouter: reasoning: { effort: 'high' } / { enabled: true } / { max_tokens }
+    const reasoning = params.reasoning;
+    if (reasoning === true) return true;
+    if (isNonOffString(reasoning)) return true;
+    if (reasoning && typeof reasoning === 'object') {
+        if (isNonOffString(reasoning.effort)) return true;
+        if (reasoning.enabled === true) return true;
+        const rTokens = reasoning.max_tokens ?? reasoning.budget_tokens;
+        if (typeof rTokens === 'number' && Number.isFinite(rTokens) && rTokens > 0) return true;
+    }
+
+    // 2. OpenAI Chat Completions: reasoning_effort: 'high' / 'medium' / 'low' ...
+    if (isNonOffString(params.reasoning_effort)) return true;
+
+    // 3. Anthropic / DeepSeek / GLM / Kimi / Doubao: thinking: true | 'high' | { type: 'enabled' | 'adaptive', budget_tokens }
+    const thinking = params.thinking;
+    if (thinking === true) return true;
+    if (isNonOffString(thinking)) return true;
+    if (thinking && typeof thinking === 'object') {
+        const type = typeof thinking.type === 'string' ? thinking.type.trim().toLowerCase() : '';
+        if (type && !OFF_THINKING_VALUES.has(type)) return true;
+        const budget = thinking.budget_tokens ?? thinking.budgetTokens;
+        if (!OFF_THINKING_VALUES.has(type) && typeof budget === 'number' && Number.isFinite(budget) && budget > 0) {
+            return true;
+        }
+    }
+
+    // 4. Qwen / SiliconFlow / ModelScope: enable_thinking: true
+    if (params.enable_thinking === true) return true;
+
+    // 5. 顶层 thinking_budget / thinkingBudget（0 表示关闭，非 0 表示开启或动态）
+    const topBudget = params.thinking_budget ?? params.thinkingBudget;
+    if (typeof topBudget === 'number' && Number.isFinite(topBudget) && topBudget !== 0) return true;
+
+    // 6. Gemini 原生 / REST: thinkingConfig / thinking_config / generationConfig.thinkingConfig
+    if (hasActiveThinkingConfig(params.thinkingConfig) || hasActiveThinkingConfig(params.thinking_config)) {
+        return true;
+    }
+    const genCfg = params.generationConfig ?? params.generation_config;
+    if (genCfg && typeof genCfg === 'object') {
+        if (hasActiveThinkingConfig(genCfg.thinkingConfig) || hasActiveThinkingConfig(genCfg.thinking_config)) {
+            return true;
+        }
+    }
+
+    // 7. OpenAI 兼容层 extra_body（如 extra_body.google.thinking_config 或嵌套原生思考参数）
+    if (params.extra_body && typeof params.extra_body === 'object') {
+        const googleExtra = params.extra_body.google;
+        if (googleExtra && typeof googleExtra === 'object') {
+            if (hasActiveThinkingConfig(googleExtra.thinking_config) || hasActiveThinkingConfig(googleExtra.thinkingConfig)) {
+                return true;
+            }
+        }
+        if (hasExplicitThinkingParams(params.extra_body, depth + 1)) return true;
+    }
+
+    return false;
+}
+
+/**
+ * 校验 prompt 模板是否满足 KV-Cache 静态前缀顺序：
+ * 所有存在的静态段占位符（$COMMAND_DOCS / $CODE_DOCS / $EXAMPLES）必须位于
+ * 所有存在的动态段占位符（$SELF_PROMPT / $MEMORY / $STATS / $INVENTORY）之前。
+ * @param {string} template
+ * @returns {boolean}
+ */
+export function isStaticPrefixOrdered(template) {
+    if (typeof template !== 'string') return false;
+    const staticPositions = STATIC_PLACEHOLDERS
+        .map(p => template.indexOf(p))
+        .filter(i => i >= 0);
+    const dynamicPositions = DYNAMIC_PLACEHOLDERS
+        .map(p => template.indexOf(p))
+        .filter(i => i >= 0);
+    if (staticPositions.length === 0 || dynamicPositions.length === 0) return true;
+    const lastStatic = Math.max(...staticPositions);
+    const firstDynamic = Math.min(...dynamicPositions);
+    return lastStatic < firstDynamic;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -81,7 +205,23 @@ export class Prompter {
         };
 
         let chat_model_profile = selectAPI(inherit(this.profile.model));
+        this._chat_provider = chat_model_profile.api || '';
+        this._chat_model_name = chat_model_profile.model || '';
         this.chat_model = createModel(chat_model_profile, 'chat');
+        this._chat_thinking = this._resolveEffectiveBaseThinking(
+            chat_model_profile.thinking ?? this.thinking ?? 'off',
+            chat_model_profile.params,
+            this.chat_model?.params,
+        );
+
+        const reflectionCfg = this.profile.evidence_reflection;
+        if (reflectionCfg === false) {
+            this.evidence_reflection = new EvidenceReflection({ enabled: false });
+        } else if (reflectionCfg && typeof reflectionCfg === 'object') {
+            this.evidence_reflection = new EvidenceReflection({ enabled: true, ...reflectionCfg });
+        } else {
+            this.evidence_reflection = new EvidenceReflection({ enabled: true });
+        }
 
         if (this.profile.code_model) {
             let code_model_profile = selectAPI(inherit(this.profile.code_model));
@@ -227,13 +367,16 @@ export class Prompter {
         prompt = prompt.replaceAll('$NAME', this.agent.name);
 
         if (prompt.includes('$STATS')) {
-            let stats = await getCommand('!stats').perform(this.agent) + '\n';
-            stats += await getCommand('!entities').perform(this.agent) + '\n';
-            stats += await getCommand('!nearbyBlocks').perform(this.agent);
+            // System-prompt snapshots are rebuilt fresh every turn (not persisted in convo
+            // history), so they must bypass the readout dedup gate and never pollute its cache.
+            const promptReadoutOpts = { bypassReadoutGate: true };
+            let stats = await getCommand('!stats').perform(this.agent, promptReadoutOpts) + '\n';
+            stats += await getCommand('!entities').perform(this.agent, promptReadoutOpts) + '\n';
+            stats += await getCommand('!nearbyBlocks').perform(this.agent, promptReadoutOpts);
             prompt = prompt.replaceAll('$STATS', stats);
         }
         if (prompt.includes('$INVENTORY')) {
-            let inventory = await getCommand('!inventory').perform(this.agent);
+            let inventory = await getCommand('!inventory').perform(this.agent, { bypassReadoutGate: true });
             prompt = prompt.replaceAll('$INVENTORY', inventory);
         }
         if (prompt.includes('$ACTION')) {
@@ -263,7 +406,7 @@ export class Prompter {
             prompt = prompt.replaceAll('$CONVO', 'Recent conversation:\n' + stringifyTurns(messages));
         if (prompt.includes('$SELF_PROMPT')) {
             // if active or paused, show the current goal
-            let self_prompt = !this.agent.self_prompter.isStopped() ? `YOUR CURRENT ASSIGNED GOAL: "${this.agent.self_prompter.prompt}"\n` : '';
+            let self_prompt = !this.agent.self_prompter.isStopped() ? `YOUR CURRENT ASSIGNED GOAL: "${this.agent.self_prompter.prompt}"` : '';
             prompt = prompt.replaceAll('$SELF_PROMPT', self_prompt);
         }
         if (prompt.includes('$LAST_GOALS')) {
@@ -310,9 +453,48 @@ export class Prompter {
         this.last_prompt_time = Date.now();
     }
 
-    async promptConvo(messages) {
+    _resolveEffectiveBaseThinking(baseThinking, ...extraParamSources) {
+        const base = (typeof baseThinking === 'string' && baseThinking.trim())
+            ? baseThinking.trim()
+            : 'off';
+        const lower = base.toLowerCase();
+        if (lower !== 'off' && lower !== 'none') {
+            return base;
+        }
+        const paramSources = [
+            ...extraParamSources,
+            this.profile?.model && typeof this.profile.model === 'object' ? this.profile.model.params : null,
+            this.chat_model?.params,
+        ];
+        if (paramSources.some(p => hasExplicitThinkingParams(p))) {
+            return 'explicit';
+        }
+        return base;
+    }
+
+    async promptConvo(messages, opts = {}) {
         this.most_recent_msg_time = Date.now();
         let current_msg_time = this.most_recent_msg_time;
+
+        // 单次思考档位解析（在重试循环之外判定，保证同一次 promptConvo 最多消耗一次证据配额）：
+        // 1. 若调用方显式传入 opts.thinkingOverride，直接采用；
+        // 2. 否则若传入 opts.retryEvidence，交由 EvidenceReflection 按冷却与结构化证据决定是否单次升至 low；
+        // 3. 若用户已显式设置非 off 思考档位（含 model.params 中的原生推理/思考参数），EvidenceReflection 自动跳过，绝不覆盖。
+        let effectiveThinkingOverride = null;
+        if (opts && typeof opts.thinkingOverride === 'string' && opts.thinkingOverride.trim()) {
+            effectiveThinkingOverride = opts.thinkingOverride.trim();
+        } else if (opts && opts.retryEvidence && this.evidence_reflection) {
+            const baseThinking = this._resolveEffectiveBaseThinking(this._chat_thinking ?? this.thinking ?? 'off');
+            const decision = this.evidence_reflection.selectThinking(baseThinking, opts.retryEvidence, {
+                signal: opts.signal,
+                provider: this._chat_provider,
+                model: this._chat_model_name,
+            });
+            if (decision.selected && decision.thinkingOverride) {
+                effectiveThinkingOverride = decision.thinkingOverride;
+                console.log(`🧠 [EvidenceReflection] 触发单次 ${effectiveThinkingOverride} 思考（原因: ${decision.reason}）`);
+            }
+        }
 
         for (let i = 0; i < 3; i++) { // try 3 times to avoid hallucinations
             await this.checkCooldown();
@@ -325,7 +507,9 @@ export class Prompter {
             let generation;
 
             try {
-                generation = await this.chat_model.sendRequest(messages, prompt);
+                generation = effectiveThinkingOverride
+                    ? await this.chat_model.sendRequest(messages, prompt, undefined, { thinkingOverride: effectiveThinkingOverride })
+                    : await this.chat_model.sendRequest(messages, prompt);
                 if (typeof generation !== 'string') {
                     console.error('Error: Generated response is not a string', generation);
                     throw new Error('Generated response is not a string');

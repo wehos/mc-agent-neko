@@ -1,5 +1,6 @@
 import * as world from '../library/world.js';
 import * as mc from '../../utils/mcdata.js';
+import { hasLineOfSight } from '../library/skills.js';
 import { getCommandDocs } from './index.js';
 import convoManager from '../conversation.js';
 import { checkLevelBlueprint, checkBlueprint } from '../tasks/construction_tasks.js';
@@ -7,6 +8,54 @@ import { load } from 'cheerio';
 
 const pad = (str) => {
     return '\n' + str + '\n';
+}
+
+/**
+ * Readout deduplication gate (ported from dsh-minecraft-agent/src/mc-perception.ts).
+ * Within `windowMs` (default 120s), identical readouts for the same `kind` short-circuit.
+ * Stamps must exclude clocks/timestamps so unchanged state stays deduplicated.
+ */
+export function createReadoutGate(windowMs = 120_000) {
+    const seen = new Map();
+    return {
+        duplicate(kind, stamp, now = Date.now()) {
+            const prev = seen.get(kind);
+            if (prev && prev.stamp === stamp && now - prev.at <= windowMs) return true;
+            seen.set(kind, { stamp, at: now });
+            return false;
+        },
+        reset(kind) {
+            if (kind) seen.delete(kind);
+            else seen.clear();
+        },
+    };
+}
+
+const _agentReadoutGates = new WeakMap();
+function _getAgentReadoutGate(agent) {
+    if (!agent || typeof agent !== 'object') return null;
+    let gate = _agentReadoutGates.get(agent);
+    if (!gate) {
+        gate = createReadoutGate(120_000);
+        _agentReadoutGates.set(agent, gate);
+    }
+    return gate;
+}
+
+export function resetReadoutGate(agent, kind) {
+    const gate = agent && typeof agent === 'object' ? _agentReadoutGates.get(agent) : null;
+    if (gate) gate.reset(kind);
+}
+
+function _applyReadoutGate(agent, kind, res, options) {
+    if (options && options.bypassReadoutGate) {
+        return pad(res);
+    }
+    const gate = _getAgentReadoutGate(agent);
+    if (gate && gate.duplicate(kind, res)) {
+        return pad(`${kind}: unchanged since last readout (already reported within 120s).`);
+    }
+    return pad(res);
 }
 
 // queries are commands that just return strings and don't affect anything in the world
@@ -66,7 +115,7 @@ export const queryList = [
     {
         name: "!inventory",
         description: "Get your bot's inventory.",
-        perform: function (agent) {
+        perform: function (agent, options) {
             let bot = agent.bot;
             let inventory = world.getInventoryCounts(bot);
             let res = 'INVENTORY';
@@ -97,13 +146,13 @@ export const queryList = [
             if (!helmet && !chestplate && !leggings && !boots)
                 res += 'Nothing';
 
-            return pad(res);
+            return _applyReadoutGate(agent, '!inventory', res, options);
         }
     },
     {
         name: "!nearbyBlocks",
         description: "Get the blocks near the bot.",
-        perform: function (agent) {
+        perform: function (agent, options) {
             let bot = agent.bot;
             let res = 'NEARBY_BLOCKS';
             let blocks = world.getNearestBlocks(bot);
@@ -126,13 +175,13 @@ export const queryList = [
                 res += '\n- ' + world.getSurroundingBlocks(bot).join('\n- ');
                 res += `\n- First Solid Block Above Head: ${world.getFirstBlockAboveHead(bot, null, 32)}`;
             }
-            return pad(res);
+            return _applyReadoutGate(agent, '!nearbyBlocks', res, options);
         }
     },
     {
         name: "!craftable",
         description: "Get the craftable items with the bot's inventory.",
-        perform: function (agent) {
+        perform: function (agent, options) {
             let craftable = world.getCraftableItems(agent.bot);
             let res = 'CRAFTABLE_ITEMS';
             for (const item of craftable) {
@@ -141,13 +190,13 @@ export const queryList = [
             if (res == 'CRAFTABLE_ITEMS') {
                 res += ': none';
             }
-            return pad(res);
+            return _applyReadoutGate(agent, '!craftable', res, options);
         }
     },
     {
         name: "!entities",
         description: "Get the nearby players and entities.",
-        perform: function (agent) {
+        perform: function (agent, options) {
             let bot = agent.bot;
             let res = 'NEARBY_ENTITIES';
             let players = world.getNearbyPlayerNames(bot);
@@ -162,6 +211,13 @@ export const queryList = [
             }
 
             let nearbyEntities = world.getNearbyEntities(bot);
+            const eyePos = (bot.entity && bot.entity.position && typeof bot.blockAt === 'function')
+                ? {
+                    x: bot.entity.position.x,
+                    y: bot.entity.position.y + (bot.entity.height ? bot.entity.height * 0.9 : 1.62),
+                    z: bot.entity.position.z,
+                }
+                : null;
             let entityCounts = {};
             let villagerIds = [];
             let babyVillagerIds = [];
@@ -170,6 +226,15 @@ export const queryList = [
             for (const entity of nearbyEntities) {
                 if (entity.type === 'player' || entity.name === 'item')
                     continue;
+                if (eyePos && entity.position) {
+                    const targetPos = {
+                        x: entity.position.x,
+                        y: entity.position.y + (entity.height ? entity.height * 0.5 : 0.9),
+                        z: entity.position.z,
+                    };
+                    if (!hasLineOfSight(bot, eyePos, targetPos))
+                        continue;
+                }
                     
                 if (!entityCounts[entity.name]) {
                     entityCounts[entity.name] = 0;
@@ -209,7 +274,7 @@ export const queryList = [
             if (res == 'NEARBY_ENTITIES') {
                 res += ': none';
             }
-            return pad(res);
+            return _applyReadoutGate(agent, '!entities', res, options);
         }
     },
     {

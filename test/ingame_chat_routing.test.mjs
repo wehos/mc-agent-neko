@@ -59,10 +59,25 @@ test('@neko chat is submitted as a highest-priority admin mission', () => {
     agent._routeIngameChat(PLAYER, '  @neko build a shelter', CHAT_JSON, []);
 
     assert.deepEqual(plain(submissions), [{
-        text: 'build a shelter',
+        text: `[玩家 ${PLAYER} 说] build a shelter`,
         taskId: null,
         origin: 'chat',
     }]);
+    assert.equal(agent._chatFwdBuf, undefined);
+});
+
+test('bang lifecycle commands bypass speaker prefix so AdminMission._submit matches them directly', () => {
+    const { agent, submissions } = makeAgent();
+
+    agent._routeIngameChat(PLAYER, '!endGoal', CHAT_JSON, []);
+    agent._routeIngameChat(PLAYER, '!cannotComplete("no diamonds")', CHAT_JSON, []);
+    agent._routeIngameChat(PLAYER, '@neko !endGoal', CHAT_JSON, []);
+
+    assert.deepEqual(plain(submissions), [
+        { text: '!endGoal', taskId: null, origin: 'chat' },
+        { text: '!cannotComplete("no diamonds")', taskId: null, origin: 'chat' },
+        { text: '!endGoal', taskId: null, origin: 'chat' },
+    ]);
     assert.equal(agent._chatFwdBuf, undefined);
 });
 

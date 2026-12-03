@@ -25,6 +25,11 @@ export class SelfPrompter {
         }
         this.state = ACTIVE;
         this.prompt = prompt;
+        if (this.agent) {
+            this.agent._goalBudgetReached = null;
+            this.agent._goalCloseReason = null;
+        }
+        try { this.agent?.runtimeGuards?.resetGoal?.(prompt); } catch (_) {}
         this.startLoop();
     }
 
@@ -66,6 +71,23 @@ export class SelfPrompter {
         this.loop_active = true;
         let no_command_count = 0;
         const MAX_NO_COMMAND = 3;
+        const handleGoalTermination = async () => {
+            const reason = this.agent?._goalBudgetReached || this.agent?._goalCloseReason;
+            if (!reason) return false;
+            this.agent._goalBudgetReached = null;
+            this.agent._goalCloseReason = null;
+            if (this.owner) {
+                this.loop_active = false;
+                this.interrupt = false;
+                try { await this.owner.onNoProgress(reason); } catch (e) { console.error('onNoProgress error:', e); }
+                return 'returned';
+            }
+            const out = `Stopping auto-prompting: ${reason}`;
+            try { this.agent?.openChat?.(out); } catch (_) {}
+            console.warn(out);
+            this.state = STOPPED;
+            return 'break';
+        };
         while (!this.interrupt) {
             // ★PARK (no strike) while a supervised skill owns the body: handleMessage('system')
             //   early-returns false under supervised_skill (agent.js), so without this park each
@@ -75,10 +97,39 @@ export class SelfPrompter {
                 await new Promise(r => setTimeout(r, this.cooldown));
                 continue;
             }
+            const preTerm = await handleGoalTermination();
+            if (preTerm === 'returned') return;
+            if (preTerm === 'break') break;
+
             const msg = `You are self-prompting with the goal: '${this.prompt}'. Your next response MUST contain a command with this syntax: !commandName. Respond:`;
 
             let used_command = await this.agent.handleMessage('system', msg, -1);
+            const postTerm = await handleGoalTermination();
+            if (postTerm === 'returned') return;
+            if (postTerm === 'break') break;
+
             if (!used_command) {
+                // ★DSH decisionReviewNotice 有界纠偏: 自主回合只回文字没发 !command 时，
+                //   在同一目标内最多给一次结构化纠偏提示，而不是立刻计入放弃。
+                const guards = this.agent?.runtimeGuards;
+                if (guards && !this.interrupt) {
+                    const reviewRes = guards.onAutonomousTurnNoCommand({
+                        goalId: this.prompt,
+                        responseText: this.agent._lastTurnResponseText || '',
+                    });
+                    if (reviewRes?.repairNotice && !this.interrupt) {
+                        used_command = await this.agent.handleMessage('system', reviewRes.repairNotice, -1);
+                        const repairTerm = await handleGoalTermination();
+                        if (repairTerm === 'returned') return;
+                        if (repairTerm === 'break') break;
+                        if (used_command) {
+                            no_command_count = 0;
+                            try { guards.noopRounds?.reset?.(); guards.retryEvidence?.clearDecisionReview?.(); } catch (_) {}
+                            await new Promise(r => setTimeout(r, this.cooldown));
+                            continue;
+                        }
+                    }
+                }
                 no_command_count++;
                 if (no_command_count >= MAX_NO_COMMAND) {
                     if (this.owner) {
@@ -102,6 +153,7 @@ export class SelfPrompter {
             }
             else {
                 no_command_count = 0;
+                try { this.agent?.runtimeGuards?.noopRounds?.reset?.(); } catch (_) {}
                 await new Promise(r => setTimeout(r, this.cooldown));
             }
         }

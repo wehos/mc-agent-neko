@@ -97,6 +97,61 @@ function _pathDangerZone() {
     } catch (e) { _dzPath.z = null; }
     return _dzPath.z;
 }
+
+// ★BASE PROTECTION ZONE (ported from dsh-minecraft-agent/src/mc-tools.ts):
+// Reads data/base-protect.json {"x":..,"y":..,"z":..,"r":..} (default r=16) and
+// charges +100 break cost inside the radius via Movements.exclusionAreasBreak so
+// pathfinder routes around core base structures instead of chewing through walls.
+let _baseProtectCache = { t: 0, zone: null };
+export function resetBaseProtectCache() {
+    _baseProtectCache = { t: 0, zone: null };
+}
+export function loadBaseProtectConfig(opts = {}) {
+    const { configPath, cacheMs = 5000 } = opts || {};
+    if (!configPath && cacheMs > 0 && Date.now() - _baseProtectCache.t < cacheMs) {
+        return _baseProtectCache.zone;
+    }
+    const candidates = configPath
+        ? [configPath]
+        : [dataPath('base-protect.json'), path.resolve(process.cwd(), 'data', 'base-protect.json')];
+    let zone = null;
+    try {
+        const found = candidates.find((p) => p && fs_dz.existsSync(p));
+        if (found) {
+            const cfg = JSON.parse(fs_dz.readFileSync(found, 'utf8'));
+            if (cfg && Number.isFinite(cfg.x) && Number.isFinite(cfg.y) && Number.isFinite(cfg.z)) {
+                const r = (Number.isFinite(cfg.r) && cfg.r > 0) ? cfg.r : 16;
+                zone = { x: cfg.x, y: cfg.y, z: cfg.z, r };
+            }
+        }
+    } catch (e) {
+        zone = null;
+    }
+    if (!configPath) {
+        _baseProtectCache = { t: Date.now(), zone };
+    }
+    return zone;
+}
+export function createBaseProtectExclusion(zone, cost = 100) {
+    return (block) => {
+        if (!zone || !block || !block.position) return 0;
+        const d = Math.hypot(
+            block.position.x - zone.x,
+            block.position.y - zone.y,
+            block.position.z - zone.z,
+        );
+        return d <= zone.r ? cost : 0;
+    };
+}
+export function applyBaseProtection(movements, zoneOrOpts = null, cost = 100) {
+    if (!movements || !Array.isArray(movements.exclusionAreasBreak)) return false;
+    const zone = (zoneOrOpts && Number.isFinite(zoneOrOpts.x) && Number.isFinite(zoneOrOpts.y) && Number.isFinite(zoneOrOpts.z))
+        ? { x: zoneOrOpts.x, y: zoneOrOpts.y, z: zoneOrOpts.z, r: (Number.isFinite(zoneOrOpts.r) && zoneOrOpts.r > 0) ? zoneOrOpts.r : 16 }
+        : loadBaseProtectConfig(zoneOrOpts || {});
+    if (!zone) return false;
+    movements.exclusionAreasBreak.push(createBaseProtectExclusion(zone, cost));
+    return true;
+}
 // ★OWN-INFRASTRUCTURE BREAK BAN (live 2026-07-02 05:21Z: bot dug up its OWN white_bed —
 // mine_motion.jsonl logs the dig with skill:null, i.e. no skill code asked for it; the
 // pathfinder's canDig planning priced the bed like any 1-cost obstacle and chewed through.
@@ -200,6 +255,18 @@ class _NoScaffoldMovements extends _PFMovements {
                 try {
                     return _bot.inventory.items().some(i => /_pickaxe$/.test(i.name)) ? 0 : 100;
                 } catch (e) { return 0; }
+            });
+            // Base protection zone: avoid breaking blocks inside configured core base radius.
+            this.exclusionAreasBreak.push((block) => {
+                const zone = (_bot && _bot._baseProtectZone) || loadBaseProtectConfig();
+                if (!zone || !block || !block.position) return 0;
+                const r = (Number.isFinite(zone.r) && zone.r > 0) ? zone.r : 16;
+                const d = Math.hypot(
+                    block.position.x - zone.x,
+                    block.position.y - zone.y,
+                    block.position.z - zone.z,
+                );
+                return d <= r ? 100 : 0;
             });
         }
         // ★MOB-COST PATHING (2026-07-05 安全自查 C4; 2026-07-08 平原寻路回归修 = 本次): pathfinder
@@ -5182,7 +5249,11 @@ export async function goToGoal(bot, goal) {
                         } else {
                             log(bot, `⚠️ Stuck! Attempting manual unstick (${unstickAttempts}/${maxUnstickAttempts})...`);
                             motionAudit(bot, 'path.unstick', { seq: navSeq, attempt: unstickAttempts, reason: 'stuck', goal: goalInfo });
-                            await attemptUnstick(bot);
+                            if (unstickAttempts >= 2) {
+                                await resyncPulse(bot);
+                            } else {
+                                await attemptUnstick(bot);
+                            }
                         }
                     }
                     
@@ -5218,7 +5289,11 @@ export async function goToGoal(bot, goal) {
                     } else {
                         log(bot, `Path failed, attempting unstick (${unstickAttempts}/${maxUnstickAttempts})...`);
                         motionAudit(bot, 'path.unstick', { seq: navSeq, attempt: unstickAttempts, reason: 'path-failed', goal: goalInfo });
-                        await attemptUnstick(bot);
+                        if (unstickAttempts >= 2) {
+                            await resyncPulse(bot);
+                        } else {
+                            await attemptUnstick(bot);
+                        }
                     }
                 }
                 await new Promise(r => setTimeout(r, 500));
@@ -7865,4 +7940,427 @@ export async function boatEscape(bot, tx, tz, opts = {}) {
     trace(`done: net ${Math.round(dist)}b (${reason}) hp=${Math.round(bot.health)} O2=${bot.oxygenLevel}`);
     if (dist > 16) return { crossed: Math.round(dist) };
     return false;
+}
+
+// ── Ported primitives from dsh-minecraft-agent ────────────────────────────────
+
+const _FURNACE_BLOCK_NAMES = new Set(['furnace', 'blast_furnace', 'smoker']);
+const _ENCHANT_TABLE_NAMES = new Set(['enchanting_table', 'enchantment_table']);
+const _defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function _openWindowWithRetry(openFn, sleepFn = _defaultSleep) {
+    try {
+        return await openFn();
+    } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/windowOpen did not fire/.test(msg)) throw err;
+        await sleepFn(600);
+        return await openFn();
+    }
+}
+
+function _closeContainerWindow(bot, win) {
+    if (!win) return;
+    try {
+        if (typeof win.close === 'function') {
+            win.close();
+            return;
+        }
+    } catch (e) {}
+    try {
+        if (bot && typeof bot.closeWindow === 'function') {
+            bot.closeWindow(win);
+        }
+    } catch (e) {}
+}
+
+/**
+ * Determine whether a block occludes line of sight.
+ * Transparent/pass-through blocks (glass, leaves, water, ice, cobweb, air) do not block sight.
+ */
+export function isSightOpaqueBlock(block) {
+    if (!block || block.boundingBox === 'empty') return false;
+    const n = block.name ?? '';
+    if (
+        n === 'air' ||
+        n === 'cave_air' ||
+        n === 'void_air' ||
+        n.includes('glass') ||
+        n.includes('leaves') ||
+        n.includes('water') ||
+        n.includes('ice') ||
+        n.includes('cobweb')
+    ) {
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Amanatides-Woo 3D DDA voxel traversal line-of-sight check.
+ * Traverses blocks from eye to target and returns false if any opaque block occludes sight.
+ * Glass, leaves, water, ice, cobweb, and air/empty blocks are treated as transparent.
+ */
+export function hasLineOfSight(bot, eye, target, opts = {}) {
+    if (!bot || typeof bot.blockAt !== 'function' || !eye || !target) return true;
+    const maxSteps = Number.isFinite(opts.maxSteps) && opts.maxSteps > 0 ? opts.maxSteps : 128;
+    const tx = Math.floor(target.x);
+    const ty = Math.floor(target.y);
+    const tz = Math.floor(target.z);
+    let x = Math.floor(eye.x);
+    let y = Math.floor(eye.y);
+    let z = Math.floor(eye.z);
+    if (x === tx && y === ty && z === tz) return true;
+
+    const dx = target.x - eye.x;
+    const dy = target.y - eye.y;
+    const dz = target.z - eye.z;
+    const stepX = dx > 0 ? 1 : -1;
+    const stepY = dy > 0 ? 1 : -1;
+    const stepZ = dz > 0 ? 1 : -1;
+    const tDeltaX = dx !== 0 ? Math.abs(1 / dx) : Infinity;
+    const tDeltaY = dy !== 0 ? Math.abs(1 / dy) : Infinity;
+    const tDeltaZ = dz !== 0 ? Math.abs(1 / dz) : Infinity;
+    let tMaxX = dx !== 0 ? (dx > 0 ? (x + 1 - eye.x) : (eye.x - x)) * tDeltaX : Infinity;
+    let tMaxY = dy !== 0 ? (dy > 0 ? (y + 1 - eye.y) : (eye.y - y)) * tDeltaY : Infinity;
+    let tMaxZ = dz !== 0 ? (dz > 0 ? (z + 1 - eye.z) : (eye.z - z)) * tDeltaZ : Infinity;
+
+    let guard = 0;
+    while (guard++ < maxSteps) {
+        if (tMaxX < tMaxY && tMaxX < tMaxZ) {
+            if (tMaxX > 1) break;
+            x += stepX;
+            tMaxX += tDeltaX;
+        } else if (tMaxY < tMaxZ) {
+            if (tMaxY > 1) break;
+            y += stepY;
+            tMaxY += tDeltaY;
+        } else {
+            if (tMaxZ > 1) break;
+            z += stepZ;
+            tMaxZ += tDeltaZ;
+        }
+        if (x === tx && y === ty && z === tz) return true;
+        const b = bot.blockAt(new Vec3(x, y, z));
+        if (isSightOpaqueBlock(b)) return false;
+    }
+    return true;
+}
+
+/**
+ * Four-directional jump physics desync pulse (vertical jump + forward/back/left/right with jump).
+ * Forces server position correction to break vertical desync and foliage/corner wedges.
+ */
+export async function resyncPulse(bot, opts = {}) {
+    if (!bot || typeof bot.setControlState !== 'function') return false;
+    const sleepFn = typeof opts.sleep === 'function' ? opts.sleep : _defaultSleep;
+    const jumpMs = opts.jumpMs ?? 400;
+    const settleMs = opts.settleMs ?? 300;
+    const dirMs = opts.dirMs ?? 500;
+    const pauseMs = opts.pauseMs ?? 200;
+    const dirs = ['forward', 'back', 'left', 'right'];
+    let activeDir = null;
+    try {
+        bot.setControlState('jump', true);
+        await sleepFn(jumpMs);
+        bot.setControlState('jump', false);
+        await sleepFn(settleMs);
+        for (const dir of dirs) {
+            if (bot.interrupt_code) break;
+            activeDir = dir;
+            bot.setControlState('jump', true);
+            bot.setControlState(dir, true);
+            await sleepFn(dirMs);
+            bot.setControlState(dir, false);
+            bot.setControlState('jump', false);
+            activeDir = null;
+            await sleepFn(pauseMs);
+        }
+        return true;
+    } catch (e) {
+        return false;
+    } finally {
+        try {
+            if (activeDir) bot.setControlState(activeDir, false);
+            bot.setControlState('jump', false);
+        } catch (e) {}
+    }
+}
+
+/**
+ * Inspect the nearest furnace, blast furnace, or smoker without removing items.
+ * Reports input, fuel, output, and remaining smelt time if active.
+ */
+export async function viewFurnaceContent(bot, range = 16, opts = {}) {
+    const sleepFn = typeof opts.sleep === 'function' ? opts.sleep : _defaultSleep;
+    const searchRange = Math.max(1, Math.floor(Number(range ?? 16)) || 16);
+    const block = typeof bot.findBlock === 'function'
+        ? bot.findBlock({
+            matching: (b) => !!b && _FURNACE_BLOCK_NAMES.has(b.name),
+            maxDistance: searchRange,
+        })
+        : null;
+    if (!block) {
+        const msg = 'No furnace/blast_furnace/smoker found nearby.';
+        log(bot, msg);
+        return msg;
+    }
+
+    if (bot.entity && bot.entity.position && typeof bot.entity.position.distanceTo === 'function') {
+        if (bot.entity.position.distanceTo(block.position) > 3) {
+            const mover = typeof opts.moveTo === 'function'
+                ? opts.moveTo
+                : (p) => goToPosition(bot, p.x, p.y, p.z, 3);
+            try {
+                const reached = await mover(block.position);
+                if (reached === false) {
+                    const msg = 'Could not reach the furnace.';
+                    log(bot, msg);
+                    return msg;
+                }
+            } catch (err) {
+                const msg = `Could not reach the furnace: ${err instanceof Error ? err.message : String(err)}`;
+                log(bot, msg);
+                return msg;
+            }
+        }
+    }
+
+    let furnace;
+    try {
+        furnace = await _openWindowWithRetry(() => bot.openFurnace(block), sleepFn);
+    } catch (err) {
+        const msg = `Failed to open furnace: ${err instanceof Error ? err.message : String(err)}`;
+        log(bot, msg);
+        return msg;
+    }
+
+    try {
+        const at = `(${block.position.x}, ${block.position.y}, ${block.position.z})`;
+        const inp = typeof furnace.inputItem === 'function' ? furnace.inputItem() : null;
+        const fu = typeof furnace.fuelItem === 'function' ? furnace.fuelItem() : null;
+        const out = typeof furnace.outputItem === 'function' ? furnace.outputItem() : null;
+        const secsLeft = furnace.progressSeconds;
+        const prog = typeof secsLeft === 'number' && secsLeft > 0 ? `, ~${Math.ceil(secsLeft)}s left` : '';
+        const report = [
+            `${block.name} at ${at}:`,
+            `- input: ${inp ? `${inp.name} x${inp.count}` : 'empty'}`,
+            `- fuel: ${fu ? `${fu.name} x${fu.count}` : 'empty'}`,
+            `- output: ${out ? `${out.name} x${out.count}` : 'empty'}${prog}`,
+        ].join('\n');
+        log(bot, report);
+        return report;
+    } finally {
+        _closeContainerWindow(bot, furnace);
+    }
+}
+
+/**
+ * Enchant an inventory item at the nearest enchanting table.
+ * Pre-checks item, enchanting table, lapis_lazuli, and experience level; waits for offers;
+ * picks the specified slot (0/1/2) or automatically selects the highest affordable offer.
+ */
+export async function doEnchant(bot, itemNameOrArgs, choice = null, opts = {}) {
+    let itemName = itemNameOrArgs;
+    let chosenIdx = choice;
+    let options = opts;
+    if (itemNameOrArgs && typeof itemNameOrArgs === 'object') {
+        itemName = itemNameOrArgs.itemType ?? itemNameOrArgs.itemName ?? itemNameOrArgs.item_name ?? '';
+        chosenIdx = itemNameOrArgs.choice ?? null;
+        options = (choice && typeof choice === 'object') ? choice : (opts || {});
+    }
+    const sleepFn = typeof options.sleep === 'function' ? options.sleep : _defaultSleep;
+    const range = Math.max(1, Math.floor(Number(options.range ?? 16)) || 16);
+    const offerTimeoutMs = options.offerTimeoutMs ?? 10_000;
+    const offerPollMs = options.offerPollMs ?? 500;
+
+    itemName = String(itemName ?? '').trim();
+    if (!itemName) {
+        const msg = 'itemType is required for enchanting.';
+        log(bot, msg);
+        return msg;
+    }
+
+    const items = (bot.inventory && typeof bot.inventory.items === 'function') ? bot.inventory.items() : [];
+    const inv = items.find((i) => i && i.name === itemName);
+    if (!inv) {
+        const msg = `No ${itemName} in inventory.`;
+        log(bot, msg);
+        return msg;
+    }
+
+    const table = typeof bot.findBlock === 'function'
+        ? bot.findBlock({
+            matching: (b) => !!b && _ENCHANT_TABLE_NAMES.has(b.name),
+            maxDistance: range,
+        })
+        : null;
+    if (!table) {
+        const msg = 'No enchanting table nearby — craft and place one first (needs book + 2 diamonds + 4 obsidian).';
+        log(bot, msg);
+        return msg;
+    }
+
+    const lapis = items.find((i) => i && i.name === 'lapis_lazuli');
+    if (!lapis) {
+        const msg = 'No lapis_lazuli in inventory — enchanting costs 1-3 lapis and experience levels.';
+        log(bot, msg);
+        return msg;
+    }
+
+    const expLevel = (bot.experience && Number.isFinite(bot.experience.level)) ? bot.experience.level : 0;
+    if (expLevel < 1) {
+        const msg = `Not enough experience (level ${expLevel}, need 1+).`;
+        log(bot, msg);
+        return msg;
+    }
+
+    if (bot.entity && bot.entity.position && typeof bot.entity.position.distanceTo === 'function') {
+        if (bot.entity.position.distanceTo(table.position) > 3) {
+            const mover = typeof options.moveTo === 'function'
+                ? options.moveTo
+                : (p) => goToPosition(bot, p.x, p.y, p.z, 2);
+            try {
+                const reached = await mover(table.position);
+                if (reached === false) {
+                    const msg = 'Could not reach the enchanting table.';
+                    log(bot, msg);
+                    return msg;
+                }
+            } catch (err) {
+                const msg = `Could not reach the enchanting table: ${err instanceof Error ? err.message : String(err)}`;
+                log(bot, msg);
+                return msg;
+            }
+        }
+    }
+
+    let et;
+    try {
+        et = await _openWindowWithRetry(() => bot.openEnchantmentTable(table), sleepFn);
+    } catch (err) {
+        const msg = `Failed to open enchanting table: ${err instanceof Error ? err.message : String(err)}`;
+        log(bot, msg);
+        return msg;
+    }
+
+    try {
+        await et.putTargetItem(inv);
+        await et.putLapis(lapis);
+
+        const getReadyOffers = () => {
+            const list = et.enchantments;
+            if (!Array.isArray(list) || list.length === 0) return null;
+            if (!list.every((e) => e && typeof e.level === 'number' && e.level >= 0)) return null;
+            return list;
+        };
+
+        let readyFired = false;
+        let resolveReady = null;
+        let readyPromise = null;
+        const onReady = () => {
+            readyFired = true;
+            if (resolveReady) {
+                const fn = resolveReady;
+                resolveReady = null;
+                fn();
+            }
+        };
+        if (typeof et.on === 'function') {
+            readyPromise = new Promise((resolve) => { resolveReady = resolve; });
+            et.on('ready', onReady);
+        }
+
+        let offers = null;
+        try {
+            const deadline = Date.now() + offerTimeoutMs;
+            offers = getReadyOffers();
+            while (!offers && Date.now() < deadline) {
+                if (bot.interrupt_code) {
+                    const msg = 'Enchanting interrupted.';
+                    log(bot, msg);
+                    return msg;
+                }
+                if (readyPromise && !readyFired) {
+                    await Promise.race([sleepFn(offerPollMs), readyPromise]);
+                } else {
+                    await sleepFn(offerPollMs);
+                }
+                offers = getReadyOffers();
+            }
+        } finally {
+            if (typeof et.removeListener === 'function') {
+                et.removeListener('ready', onReady);
+            } else if (typeof et.off === 'function') {
+                et.off('ready', onReady);
+            }
+        }
+
+        if (!offers || !offers.some((e) => e.level > 0)) {
+            const msg = !offers
+                ? 'The table offered no enchantments (item may be unenchantable, already enchanted, or offers timed out) — took the item back.'
+                : 'The table offered no enchantments (item may be unenchantable or already enchanted) — took the item back.';
+            log(bot, msg);
+            return msg;
+        }
+
+        const curLvl = (bot.experience && Number.isFinite(bot.experience.level)) ? bot.experience.level : 0;
+        const lapisSlot = typeof et.lapisItem === 'function' ? et.lapisItem() : et.lapisItem;
+        const rawLapisCount = (lapisSlot && Number.isFinite(lapisSlot.count))
+            ? lapisSlot.count
+            : (Number.isFinite(lapis.count) ? lapis.count : 0);
+        const availableLapis = Math.max(0, Math.floor(rawLapisCount));
+
+        let idx = 0;
+        if (chosenIdx !== undefined && chosenIdx !== null && chosenIdx !== -1) {
+            idx = Math.max(0, Math.min(offers.length - 1, Math.floor(Number(chosenIdx))));
+        } else {
+            let bestLevel = -1;
+            let hasLevelAffordable = false;
+            for (let i = 0; i < offers.length; i++) {
+                const requiredLapis = i + 1;
+                if (offers[i] && offers[i].level > 0 && offers[i].level <= curLvl) {
+                    hasLevelAffordable = true;
+                    if (availableLapis >= requiredLapis && offers[i].level > bestLevel) {
+                        bestLevel = offers[i].level;
+                        idx = i;
+                    }
+                }
+            }
+            if (bestLevel === -1) {
+                const msg = hasLevelAffordable
+                    ? `Not enough lapis_lazuli (have ${availableLapis}) for any affordable offer — took the item back.`
+                    : `All offers need more levels than you have (${curLvl}) — took the item back.`;
+                log(bot, msg);
+                return msg;
+            }
+        }
+
+        const chosen = offers[idx];
+        if (!chosen || chosen.level <= 0) {
+            const msg = `Option ${idx + 1} is not available for enchanting — took the item back.`;
+            log(bot, msg);
+            return msg;
+        }
+        if (chosen.level > curLvl) {
+            const msg = `Option ${idx + 1} costs level ${chosen.level} but you have ${curLvl}.`;
+            log(bot, msg);
+            return msg;
+        }
+        const requiredLapis = idx + 1;
+        if (availableLapis < requiredLapis) {
+            const msg = `Option ${idx + 1} requires ${requiredLapis} lapis_lazuli but you only have ${availableLapis} — took the item back.`;
+            log(bot, msg);
+            return msg;
+        }
+
+        await et.enchant(idx);
+        const outItem = await et.takeTargetItem();
+        const outName = (outItem && outItem.name) ? outItem.name : itemName;
+        const msg = `Enchanted ${itemName} with option ${idx + 1} (cost ${chosen.level} level${chosen.level > 1 ? 's' : ''} + lapis) -> ${outName}`;
+        log(bot, msg);
+        return msg;
+    } finally {
+        _closeContainerWindow(bot, et);
+    }
 }

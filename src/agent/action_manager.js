@@ -1,3 +1,5 @@
+import { capBlocks, looksLikeToolError } from '../utils/receipt_budget.js';
+
 export class ActionManager {
     constructor(agent) {
         this.agent = agent;
@@ -145,7 +147,7 @@ export class ActionManager {
             }
 
             // start the action
-            await actionFn();
+            const actionResult = await actionFn();
 
             // mark action as finished + cleanup
             this.executing = false;
@@ -153,10 +155,12 @@ export class ActionManager {
             this.currentActionFn = null;
             clearTimeout(TIMEOUT);
 
-            // get bot activity summary
+            // get bot activity summary (capture raw output before summary clears bot.output)
+            const rawOutput = this.agent.bot.output == null ? '' : String(this.agent.bot.output);
             let output = this.getBotOutputSummary();
             let interrupted = this.agent.bot.interrupt_code;
             let timedout = this.timedout;
+            const toolError = !interrupted && !timedout && (looksLikeToolError(rawOutput) || looksLikeToolError(actionResult));
             this.agent.clearBotLogs();
 
             // if not interrupted and not generating, emit idle event
@@ -165,7 +169,7 @@ export class ActionManager {
             }
 
             // return action status report
-            return { success: true, message: output, interrupted, timedout };
+            return { success: !toolError, message: output, interrupted, timedout, toolError };
         } catch (err) {
             this.executing = false;
             this.currentActionLabel = '';
@@ -204,23 +208,25 @@ export class ActionManager {
             if (!interrupted) {
                 this.agent.bot.emit('idle');
             }
-            return { success: false, message, interrupted: isInterrupt || interrupted, timedout: false };
+            return { success: false, message, interrupted: isInterrupt || interrupted, timedout: false, toolError: !isInterrupt };
         }
     }
 
-    getBotOutputSummary() {
+    getBotOutputSummary(maxOut = 500) {
         const { bot } = this.agent;
         if (bot.interrupt_code && !this.timedout) return '';
-        let output = bot.output;
-        const MAX_OUT = 500;
-        if (output.length > MAX_OUT) {
-            output = `Action output is very long (${output.length} chars) and has been shortened.\n
-          First outputs:\n${output.substring(0, MAX_OUT / 2)}\n...skipping many lines.\nFinal outputs:\n ${output.substring(output.length - MAX_OUT / 2)}`;
-        }
-        else {
-            output = 'Action output:\n' + output.toString();
-        }
+        const raw = bot.output == null ? '' : String(bot.output);
         bot.output = '';
+        const trimmed = raw.trim();
+        const candidate = (trimmed.startsWith('{') && trimmed.endsWith('}')) ? trimmed : raw;
+        const limit = (Number.isFinite(maxOut) && maxOut > 0) ? maxOut : 500;
+        let output;
+        if (candidate.length > limit) {
+            const capped = capBlocks([{ type: 'text', text: candidate }], limit);
+            output = 'Action output:\n' + (capped[0]?.text ?? candidate);
+        } else {
+            output = 'Action output:\n' + raw;
+        }
         return output;
     }
 

@@ -30,6 +30,7 @@ import { readJsonFileSync } from '../utils/json_io.js';
 import { pickDeathLayers } from './death_attribution.js';
 import { deathAlertText, observeKeepInventory, countItems } from './keepinv_report.js';
 import { makeRespawnProbe } from './respawn_probe.js';
+import { RuntimeGuards } from './runtime_guards.js';
 
 // ★2026-08-07 路径统一: 本文件所有监工状态文件原来都是裸相对 'bots/_supervisor/xxx' (相对 CWD)。
 // 分发包里代码在 <包根>/app/、CWD 在 <包根>, 靠 bootstrap 的 chdir 才勉强对得上 —— 但那是兜底网,
@@ -71,6 +72,11 @@ export class Agent {
         this.npc = new NPCContoller(this);
         this.memory_bank = new MemoryBank();
         this.self_prompter = new SelfPrompter(this);
+        this.runtimeGuards = new RuntimeGuards({ selfNames: [this.name] });
+        this._lastDamageSource = null;
+        this._lastTurnResponseText = '';
+        this._goalBudgetReached = null;
+        this._goalCloseReason = null;
         // ★2026-07-07 ADMIN MISSION (用户令): every admin command (WS 'task' + in-game chat) becomes a
         //   persistent highest-priority self-prompt mission (done/overridden/impossible/survival).
         //   Default ON; set MC_ADMIN_MISSION=0 to instantly revert to the legacy one-shot admin path
@@ -237,8 +243,14 @@ export class Agent {
             if (isCmd) {
                 if (!body) return;
                 console.log(`[chat] 指令 (${username}): ${body.slice(0, 80)}`);
-                if (this._missionEnabled && this.adminMission) this.adminMission.submit({ text: body, taskId: null, origin: 'chat' });
-                else if (this.respondFunc) this.respondFunc('admin', body);
+                // ★PR #16: 把说话人透传进任务文本 —— 否则 LLM 不知道谁在请求，
+                //   actions.js 的 resolveHumanPlayerName() 会兜底成 player_username(master)，
+                //   导致其他玩家的请求全落到 master 头上。
+                // ★PR #17: 以 '!' 开头的直接/生命周期命令（如 !endGoal / !cannotComplete / !goal / !stats）
+                //   必须保留裸命令文本，避免破坏 AdminMission._submit() 的锚定生命周期匹配（误走 _handoff 标成 superseded）。
+                const missionText = body.startsWith('!') ? body : `[玩家 ${username} 说] ${body}`;
+                if (this._missionEnabled && this.adminMission) this.adminMission.submit({ text: missionText, taskId: null, origin: 'chat' });
+                else if (this.respondFunc) this.respondFunc('admin', missionText);
             } else {
                 console.log(`[chat] 聊天转发→admin llm (${username}, tr=${tr || '-'}): ${body.slice(0, 80)}`);
                 this._bufferChatForward(username, body);
@@ -479,13 +491,109 @@ export class Agent {
         bot.on('message', onMsg);
     }
 
+    _attachDamageEventListener(bot = this.bot) {
+        // 重连或新建 bot 时必须清掉旧攻击者缓存，避免跨连接污染 3s 归因窗口。
+        this._lastDamageSource = null;
+        if (!bot || !bot._client || typeof bot._client.on !== 'function') return;
+        if (bot._client._damageEventAttached) return;
+        bot._client._damageEventAttached = true;
+
+        const isCurrentBot = () => this.bot === bot && !bot._disposed;
+        try {
+            bot._client.on('damage_event', (packet) => {
+                try {
+                    if (!isCurrentBot() || !packet) return;
+                    const myId = bot.entity?.id;
+                    const targetId = packet.entityId ?? packet.entity_id;
+                    // 只处理打在 bot 自己身上的 damage_event，附近实体受伤绝不污染。
+                    if (myId === undefined || targetId !== myId) return;
+
+                    // Java 1.19.4+ damage_event:
+                    //   sourceCauseId (+1 偏移, 0=无攻击者) 是真正施害者(例如射箭的骷髅/玩家);
+                    //   sourceDirectId (+1 偏移, 0=无) 是直接伤害实体(例如箭矢)。
+                    // 不混用非 +1 偏移或语义不同的 sourceEntityId。
+                    let raw;
+                    if (packet.sourceCauseId !== undefined && packet.sourceCauseId !== null) {
+                        raw = packet.sourceCauseId;
+                    } else if (packet.source_cause_id !== undefined && packet.source_cause_id !== null) {
+                        raw = packet.source_cause_id;
+                    } else if (packet.sourceCauseID !== undefined && packet.sourceCauseID !== null) {
+                        raw = packet.sourceCauseID;
+                    } else if (packet.sourceDirectId !== undefined && packet.sourceDirectId !== null) {
+                        raw = packet.sourceDirectId;
+                    } else if (packet.source_direct_id !== undefined && packet.source_direct_id !== null) {
+                        raw = packet.source_direct_id;
+                    } else {
+                        // 无法解析攻击源字段时不误归因，清空旧缓存。
+                        this._lastDamageSource = null;
+                        return;
+                    }
+
+                    const rawNum = Number(raw);
+                    const id = rawNum - 1;
+                    // 无攻击者的环境伤害 (raw <= 0): 必须清空旧 _lastDamageSource，
+                    // 防止 3s 内后续环境伤害被误归因给前一个攻击者。
+                    if (!Number.isFinite(rawNum) || rawNum <= 0 || id < 0) {
+                        this._lastDamageSource = null;
+                        return;
+                    }
+
+                    const ent = (bot.entities || {})[id];
+                    const isPlayer = !!(ent && ent.type === 'player');
+                    const rawName = ent
+                        ? (isPlayer
+                            ? (ent.username || ent.displayName || ent.name || '')
+                            : (ent.name || ent.displayName || ent.username || ''))
+                        : '';
+                    const name = isPlayer ? String(rawName) : String(rawName).toLowerCase();
+                    this._lastDamageSource = {
+                        isPlayer,
+                        name: name || 'unknown',
+                        entityId: id,
+                        at: Date.now(),
+                    };
+                    if (name) {
+                        console.log(`★damage_event 真实攻击源: entityId=${id} name=${name} isPlayer=${isPlayer}`);
+                    }
+                } catch (e) { /* 记录失败绝不影响受击处理 */ }
+            });
+        } catch (e) {
+            console.warn('damage_event listener not attached:', e && e.message);
+        }
+    }
+
     setupBotEventHandlers(bot = this.bot) {
         const isCurrentBot = () => this.bot === bot && !bot._disposed;
+        this._attachDamageEventListener(bot);
         bot.on('login', () => {
             if (!isCurrentBot()) return;
             console.log(this.name, 'logged in!');
             serverProxy.login();
-            
+
+            // 捕获当前 bot 实例，重连后旧定时器作废。
+            const botRef = bot;
+
+            // ★PR #16 + 缺陷修复: 自动登录延后发 /login 且皮肤排后；
+            //   必须有 if (loginPwd) 守卫，未配置 login_password 时绝不发 `/login undefined`。
+            const loginPwd = typeof settings.login_password === 'string' ? settings.login_password.trim() : '';
+            const _ldRaw = Number(settings.login_delay_ms);
+            const loginDelay = Number.isFinite(_ldRaw) && _ldRaw >= 0 ? _ldRaw : 4000;
+
+            if (loginPwd) {
+                const loginTimer = setTimeout(() => {
+                    if (!isCurrentBot() || botRef !== this.bot) return;
+                    try {
+                        if (botRef && botRef.entity) {
+                            console.log(`🔑 自动登录: 延迟 ${loginDelay}ms 后发送 /login`);
+                            botRef.chat(`/login ${loginPwd}`);
+                        }
+                    } catch (err) {
+                        console.warn('自动登录发送失败:', err && err.message);
+                    }
+                }, loginDelay);
+                if (loginTimer && loginTimer.unref) loginTimer.unref();
+            }
+
             // Set skin for profile, requires Fabric Tailor. (https://modrinth.com/mod/fabrictailor)
             // ★本地皮肤支持 (session#14 用户令: 固定皮肤每次登录都套上):
             //   - 本地 PNG 走 `/skin set upload <variant> <路径>` —— FabricTailor 读取"服务器"
@@ -503,26 +611,36 @@ export class Agent {
             //      万一 FabricTailor 用的是 greedyString 参数, 无条件加引号反而会把引号当路径的一部分)。
             //   4. 重连风暴反复上传: 这个 handler 挂在 login 上, 断线重连每次都会重发, 每发一次
             //      服务端就走一遍 MineSkin 上传 (~4s) → 同一进程内同一 (variant, 路径) 只发一次。
-            const skin = this.prompter.profile.skin;
-            if (skin && skin.path) {
-                const variant = skin.model || 'classic';
-                const isUrl = /^https?:\/\//i.test(skin.path);
-                const target = isUrl ? skin.path : expandUserPath(skin.path);
-                if (!this._skinSent) this._skinSent = new Set();
-                const once = `${variant}|${target}`;
-                if (this._skinSent.has(once)) {
-                    // 重连: 皮肤本进程已经请求过, 不再劳烦服务端重新上传一次
-                } else if (!isUrl && !fs.existsSync(target)) {
-                    console.warn(`⚠️ 皮肤文件找不到: ${target}（配置里写的是 "${skin.path}"）。皮肤这次跳过，其他一切照常运行。把 PNG 放到这个位置再重启就会生效。`);
+            const sendSkin = () => {
+                if (!isCurrentBot() || botRef !== this.bot) return;
+                const skin = this.prompter && this.prompter.profile ? this.prompter.profile.skin : null;
+                if (skin && skin.path) {
+                    const variant = skin.model || 'classic';
+                    const isUrl = /^https?:\/\//i.test(skin.path);
+                    const target = isUrl ? skin.path : expandUserPath(skin.path);
+                    if (!this._skinSent) this._skinSent = new Set();
+                    const once = `${variant}|${target}`;
+                    if (this._skinSent.has(once)) {
+                        // 重连: 皮肤本进程已经请求过, 不再劳烦服务端重新上传一次
+                    } else if (!isUrl && !fs.existsSync(target)) {
+                        console.warn(`⚠️ 皮肤文件找不到: ${target}（配置里写的是 "${skin.path}"）。皮肤这次跳过，其他一切照常运行。把 PNG 放到这个位置再重启就会生效。`);
+                    } else {
+                        const arg = isUrl || !/\s/.test(target) ? target : `"${target}"`;
+                        botRef.chat(`/skin set ${isUrl ? 'URL' : 'upload'} ${variant} ${arg}`);
+                        this._skinSent.add(once);
+                        console.log(`🎨 已请求设置皮肤（${target}）…`);
+                        this._probeSkinResult(target);
+                    }
                 } else {
-                    const arg = isUrl || !/\s/.test(target) ? target : `"${target}"`;
-                    this.bot.chat(`/skin set ${isUrl ? 'URL' : 'upload'} ${variant} ${arg}`);
-                    this._skinSent.add(once);
-                    console.log(`🎨 已请求设置皮肤（${target}）…`);
-                    this._probeSkinResult(target);
+                    botRef.chat(`/skin clear`);
                 }
+            };
+
+            if (loginPwd) {
+                const skinTimer = setTimeout(sendSkin, loginDelay + 2500);
+                if (skinTimer && skinTimer.unref) skinTimer.unref();
             } else {
-                this.bot.chat(`/skin clear`);
+                sendSkin();
             }
         });
 
@@ -756,7 +874,7 @@ export class Agent {
                     // 只报死因，不断言掉落状态：本服 keepInventory 查询实测回 OFF，
                     // 而上面那帧 ws alert 是按 2026-07-08 用户令硬编码"保留"的 —— 那条不动，
                     // 但游戏内这句不能跟着断言，说错了比不说更糟。
-                    this.openChat(cause ? `我死了……${cause}。这就重生。` : '我死了……这就重生。');
+                    this.openChat(cause ? `我死了……${cause}。这就重生。` : '我死了……这就重生。', { bypassRateLimit: true });
                 }
             } catch (e) {
                 console.warn('death chat announce failed:', e);
@@ -1142,6 +1260,8 @@ export class Agent {
         //   one-shot setup to avoid a double banner/preempt. Flag-OFF (or a non-mission admin turn)
         //   runs today's block byte-for-byte.
         const _missionManagedTurn = this._missionEnabled && this.adminMission && this.adminMission.turnManaged;
+        const _missionActive = !!(this._missionEnabled && this.adminMission && this.adminMission.isActive?.());
+        const _legacyAdminTask = source === 'admin' && !_missionManagedTurn && !_missionActive;
         const _entryMissionEpoch = (this._missionEnabled && this.adminMission) ? (this.adminMission._epoch || 0) : 0;
         if (source === 'admin' && !_missionManagedTurn) {
             try { this.bot._extIntentUntil = Date.now() + 300000; } catch (e) {}
@@ -1230,15 +1350,41 @@ export class Agent {
             }
 
             // Handle other user messages
+            if (source === 'admin' && typeof message === 'string' && message.trim()) {
+                if (_legacyAdminTask) {
+                    try { this.history?.clearConstraints?.(); } catch (_) {}
+                }
+                try { this.history?.pinConstraint?.(message.trim()); } catch (_) {}
+            }
             await this.history.add(source, message);
             this.history.save();
+
+            this._lastTurnResponseText = '';
+            if (self_prompt) {
+                this._goalBudgetReached = null;
+                this._goalCloseReason = null;
+            }
 
             if (!self_prompt && this.self_prompter.isActive()) // message is from user during self-prompting
                 max_responses = 1; // force only respond to this message, then let self-prompting take over
             for (let i=0; i<max_responses; i++) {
                 if (checkInterrupt()) break;
+                const currentGoalId = this.self_prompter && this.self_prompter.isActive()
+                    ? (this.self_prompter.prompt || null)
+                    : null;
+                if (self_prompt && currentGoalId && this.runtimeGuards?.stepGoal) {
+                    const budgetClose = this.runtimeGuards.stepGoal(currentGoalId);
+                    if (budgetClose) {
+                        console.warn(`[runtimeGuards] Goal budget reached: ${budgetClose}`);
+                        this._goalBudgetReached = budgetClose;
+                        break;
+                    }
+                }
                 let history = this.history.getHistory();
-                let res = await this.prompter.promptConvo(history);
+                const retryEvidence = this.runtimeGuards ? this.runtimeGuards.getRetryEvidence() : null;
+                let res = retryEvidence
+                    ? await this.prompter.promptConvo(history, { retryEvidence })
+                    : await this.prompter.promptConvo(history);
 
                 console.log(`${this.name} full response to ${source}: ""${res}""`);
 
@@ -1292,8 +1438,26 @@ export class Agent {
                             let execute_res = await executeCommand(this, cstr);
                             console.log('Agent executed (batch):', cname, 'and got:', execute_res);
                             used_command = true;
-                            if (execute_res)
+                            if (execute_res) {
                                 this.history.add('system', execute_res);
+                                let guardClosed = false;
+                                try {
+                                    const verdict = this.runtimeGuards?.onCommandExecuted({
+                                        goalId: currentGoalId,
+                                        commandName: cname,
+                                        rawCommand: cstr,
+                                        output: execute_res,
+                                        pos: this.bot?.entity?.position,
+                                    });
+                                    if (verdict?.notice) this.history.add('system', verdict.notice);
+                                    if (verdict?.close) {
+                                        console.warn(`[runtimeGuards] Goal progress guard closed goal: ${verdict.close}`);
+                                        this._goalCloseReason = verdict.close;
+                                        guardClosed = true;
+                                    }
+                                } catch (_) {}
+                                if (guardClosed) { batch_broke = true; break; }
+                            }
                             else { batch_broke = true; break; }   // 动作被打断(falsy) → 停批, 交回上层
                         }
                         if (cmd_batch.length > MAX_BATCH)
@@ -1344,8 +1508,26 @@ export class Agent {
                         console.log('Agent executed:', command_name, 'and got:', execute_res);
                         used_command = true;
 
-                        if (execute_res)
+                        if (execute_res) {
                             this.history.add('system', execute_res);
+                            let guardClosed = false;
+                            try {
+                                const verdict = this.runtimeGuards?.onCommandExecuted({
+                                    goalId: currentGoalId,
+                                    commandName: command_name,
+                                    rawCommand: res,
+                                    output: execute_res,
+                                    pos: this.bot?.entity?.position,
+                                });
+                                if (verdict?.notice) this.history.add('system', verdict.notice);
+                                if (verdict?.close) {
+                                    console.warn(`[runtimeGuards] Goal progress guard closed goal: ${verdict.close}`);
+                                    this._goalCloseReason = verdict.close;
+                                    guardClosed = true;
+                                }
+                            } catch (_) {}
+                            if (guardClosed) break;
+                        }
                         else
                             break;
                     }
@@ -1354,6 +1536,7 @@ export class Agent {
                     this.history.add(this.name, res);
                     this.routeResponse(source, res);
                     lastConversationReply = res;
+                    this._lastTurnResponseText = res;
                     break;
                 }
 
@@ -1376,6 +1559,10 @@ export class Agent {
             //   owned by AdminMission.end() (fires exactly once at TRUE mission end, not per-turn).
             //   So skip this legacy one-shot completion entirely. Flag-OFF path unchanged.
             if (source === 'admin' && !_missionManagedTurn) {
+                if (_legacyAdminTask) {
+                    try { this.history?.clearConstraints?.(); } catch (_) {}
+                    try { this.history?.save?.(); } catch (_) {}
+                }
                 // ★外部意图独占: 本 admin chat-loop 结束(gpt-5.4-mini 判定完成)→ 释放让位戳, 内核恢复自主派发。
                 try { this.bot._extIntentUntil = 0; } catch (e) {}
                 // ★用户令: 提示指令回合结束、回到自主行动。
@@ -1439,7 +1626,13 @@ export class Agent {
         }
     }
 
-    async openChat(message) {
+    _classifyWakeEvent(event, opts = {}) {
+        if (!this.runtimeGuards) return { wake: true, category: 'ambient' };
+        const activeGoal = opts.activeGoal ?? !!(this.self_prompter && this.self_prompter.isActive());
+        return this.runtimeGuards.classifyWake(event, { ...opts, activeGoal });
+    }
+
+    async openChat(message, opts = {}) {
         let to_translate = message;
         let remaining = '';
         let command_name = containsCommand(message);
@@ -1464,7 +1657,18 @@ export class Agent {
                 speak(to_translate, this.prompter.profile.speak_model);
             }
             if (settings.chat_ingame) {
-                try { this.bot.chat(message); } catch (e) { console.warn(`openChat: chat dropped (bot connection dead): ${e.message}`); }
+                const guard = !opts?.bypassRateLimit && this.runtimeGuards?.chatGuard ? this.runtimeGuards.chatGuard : null;
+                const refusal = guard ? guard.checkMessage(message) : null;
+                if (refusal) {
+                    console.warn(`[chatGuard] 公屏发言被限流: ${refusal}`);
+                } else {
+                    try {
+                        this.bot.chat(message);
+                    } catch (e) {
+                        if (guard) guard.refund();
+                        console.warn(`openChat: chat dropped (bot connection dead): ${e.message}`);
+                    }
+                }
             }
             sendOutputToServer(this.name, message);
         }
@@ -1882,6 +2086,21 @@ export class Agent {
         if (!this.bot || !this.bot.entity) return null;
         const hints = {};
 
+        // ★PR #16: 优先用 damage_event 记下的真实攻击源(3 秒内有效)。
+        //   有它就不再按距离猜，也不会把僵尸的伤害算到站在旁边的玩家头上。
+        try {
+            const src = this._lastDamageSource;
+            if (src && Date.now() - src.at <= 3000) {
+                hints.attacker = {
+                    kind: src.isPlayer ? 'player' : (src.name || 'mob'),
+                    distance: null,
+                    verified: true,
+                };
+                if (src.isPlayer) hints.attacker.name = src.name;
+            }
+        } catch (_) { /* ignore */ }
+        const verifiedAttacker = !!(hints.attacker && hints.attacker.verified);
+
         // Environmental: block at / over the bot's feet
         try {
             const pos = this.bot.entity.position;
@@ -1936,7 +2155,7 @@ export class Agent {
                 }
             }
         } catch (_) { /* ignore */ }
-        if (closest && closestDist <= 6) {
+        if (closest && closestDist <= 6 && !verifiedAttacker) {
             hints.attacker = {
                 kind: (closest.name || closest.displayName || 'mob').toLowerCase(),
                 distance: Number(closestDist.toFixed(1)),
@@ -1971,7 +2190,7 @@ export class Agent {
                 // Prefer player over hostile mob if both present and the
                 // player is closer: a human swinging at point-blank is a
                 // stronger signal than a distant zombie.
-                if (!hints.attacker || closestPlayerDist < (hints.attacker.distance ?? Infinity)) {
+                if (!verifiedAttacker && (!hints.attacker || closestPlayerDist < (hints.attacker.distance ?? Infinity))) {
                     hints.attacker = {
                         kind: 'player',
                         name: closestPlayer,

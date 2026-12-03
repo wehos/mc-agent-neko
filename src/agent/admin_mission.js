@@ -151,9 +151,10 @@ export class AdminMission {
         return this._submitChain;
     }
 
-    async _submit({ text, taskId, origin }) {
+    async _submit({ text, taskId, origin, requestKey }) {
         try {
             text = String(text == null ? '' : text).replace(/\s+$/,'').trim();
+            const safeRequestKey = (typeof requestKey === 'string' && requestKey.trim()) ? requestKey.trim() : null;
             if (!text) {
                 // ★2026-07-14 契约补齐: 空/纯空白 ws task 仍带 task_id — 回执一帧, 否则插件挂到自身 task_timeout
                 //   再重发 (对齐 _registerDrop 建立的"绝不静默丢 ws task_id"契约)。chat 来源无 task_id, 无需回执。
@@ -197,7 +198,7 @@ export class AdminMission {
             if (await this._throttleSameIntent(text, taskId, origin)) return;
             // Synchronous handoff installs the new mission (superseding any old one atomically); the
             // UNLOCKED drive runs outside the submit chain so a later submit can preempt it mid-flight.
-            const mine = this._handoff({ text, taskId: (typeof taskId === 'string' && taskId) ? taskId : null, origin: origin || 'ws' });
+            const mine = this._handoff({ text, taskId: (typeof taskId === 'string' && taskId) ? taskId : null, origin: origin || 'ws', requestKey: safeRequestKey });
             this._drive(mine).catch(e => console.error('[adminMission] drive error:', e && e.message || e));
         } catch (e) {
             console.error('[adminMission] submit error:', e && e.message || e);
@@ -366,6 +367,7 @@ export class AdminMission {
     _handoff(mine0) {
         const now = Date.now();
         const mine = { text: mine0.text, taskId: mine0.taskId, origin: mine0.origin,
+            requestKey: mine0.requestKey || null,
             startedAt: now, deadlineAt: now + this._maxMs, deaths: 0 };
         mine.prompt = this._loopPrompt(mine.text);   // ★admin 独占铁律包裹的自驱 goal (见 _loopPrompt)
         // Supersede any running mission FIRST — fires the OLD taskId exactly once. keepLoop so the OLD
@@ -388,8 +390,9 @@ export class AdminMission {
         this._dupKey = ''; this._dupCount = 0;
         this._judgeCache = { mKey: '', nKey: '', verdict: '' };
         this._syncMirror();
+        try { this.agent?.history?.pinConstraint?.(mine.text); } catch (e) {}
         try { const b = this._bot(); if (b) b._extIntentUntil = now + MISSION_EXTINTENT_MS; } catch (e) {}
-        try { wsServer.beginMissionTask(mine.text, mine.taskId, mine.origin); } catch (e) {}
+        try { wsServer.beginMissionTask(mine.text, mine.taskId, mine.origin, mine.requestKey); } catch (e) {}
         this._emitBanner('🎯 开始执行指令：' + mine.text.replace(/\n/g, ' ').slice(0, 80));
         console.log(`[adminMission] BEGIN (${mine.origin}) task_id=${mine.taskId || '-'}: ${mine.text.slice(0, 80)}`);
         return mine;
@@ -557,7 +560,14 @@ export class AdminMission {
         if (bann) { try { this._emitBanner(bann); } catch (e) {} }
         try {
             if (m && m.origin === 'ws') {
-                wsServer.finishMission(m.taskId, this._statusFor(reason), this._messageFor(reason, detail));
+                const outcomeKind = (opts && (opts.outcome_kind === 'completed' || opts.outcome_kind === 'reported'))
+                    ? opts.outcome_kind
+                    : (opts && opts.verified === true ? 'completed' : 'reported');
+                wsServer.finishMission(m.taskId, this._statusFor(reason), this._messageFor(reason, detail), {
+                    verified: opts && opts.verified === true,
+                    outcome_kind: outcomeKind,
+                    requestKey: m.requestKey || null,
+                });
             }
         } catch (e) { console.error('[adminMission] finishMission error:', e && e.message || e); }
         console.log(`[adminMission] END ${reason}${detail ? ' (' + detail + ')' : ''} task_id=${m && m.taskId || '-'}`);
@@ -565,6 +575,7 @@ export class AdminMission {
         // ★2026-07-14 节流 (当日二版): 刻意【不】记结束任务的指纹 —— 用户令③: 没有执行中任务时,
         //   哪怕与上一轮同文也正常执行 (无状态节流只保护 RUNNING 中的任务, 不防重跑)。
 
+        try { this.agent?.history?.clearConstraints?.(); } catch (e) {}
         this.mission = null;
         this.state = IDLE;
         this._syncMirror();

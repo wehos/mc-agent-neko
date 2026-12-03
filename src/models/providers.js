@@ -286,6 +286,136 @@ export function resolveThinking(providerKey, mode) {
     return shape ? JSON.parse(JSON.stringify(shape)) : null;
 }
 
+/** 深拷贝普通对象（含函数/循环引用等不可克隆值时回退浅拷贝，绝不抛错）。 */
+export function clonePlain(obj) {
+    if (!obj || typeof obj !== 'object') return {};
+    try {
+        return structuredClone(obj);
+    } catch {
+        try {
+            return JSON.parse(JSON.stringify(obj));
+        } catch {
+            return { ...obj };
+        }
+    }
+}
+
+/** OpenAI 推理模型能力判断（与 _model_map.js 保持一致）。 */
+export function openaiReasoningCapable(model) {
+    if (!model) return false;
+    const m = String(model).toLowerCase();
+    return /(^|[/_-])(o1|o3|o4)([-.]|$)/.test(m) || m.includes('gpt-5');
+}
+
+/** Gemini 2.5+ 思考预算能力判断（与 _model_map.js 保持一致）。 */
+export function geminiThinkingCapable(model) {
+    if (!model) return false;
+    const m = String(model).toLowerCase();
+    return /gemini-(2\.5|3)/.test(m);
+}
+
+/**
+ * 基于基础 params 生成单次请求的参数副本，并按 provider 方言应用单次 thinkingOverride。
+ * 硬性不变量：永远返回新对象，绝不原地修改传入的 params（避免污染实例 this.params）。
+ *
+ * @param {object|null|undefined} params  实例基础 this.params
+ * @param {string} providerKey            providers.js 注册的 key
+ * @param {string|null|undefined} mode    单次覆盖档位：'off'|'none'|'low'|'medium'|'high'|'minimal'|'auto'
+ * @param {object} [options]              { model?: string, useChatCompletions?: boolean, nativeSdk?: boolean }
+ * @returns {object}
+ */
+export function applyThinkingOverride(params, providerKey, mode, options = {}) {
+    const next = clonePlain(params);
+    if (!mode || typeof mode !== 'string') return next;
+
+    const normalized = mode.trim().toLowerCase();
+    if (!normalized) return next;
+    const isOff = normalized === 'off' || normalized === 'none';
+
+    // 1. OpenAI 原生（gpt.js）：区分 Responses API 与 Chat Completions，受推理模型能力保护
+    if (providerKey === 'openai') {
+        if (!openaiReasoningCapable(options.model)) return next;
+        delete next.reasoning;
+        delete next.reasoning_effort;
+        if (normalized === 'auto') return next;
+        const effort = isOff ? 'none' : normalized;
+        if (options.useChatCompletions) {
+            next.reasoning_effort = effort;
+        } else {
+            next.reasoning = { effort };
+        }
+        return next;
+    }
+
+    // 2. Google Gemini 原生 SDK（gemini.js）：驼峰 thinkingConfig，受 2.5+ 模型能力保护
+    if (providerKey === 'google' && options.nativeSdk) {
+        if (!geminiThinkingCapable(options.model)) return next;
+        delete next.thinkingConfig;
+        if (normalized === 'auto') return next;
+        const budget = isOff ? 0 : (normalized === 'high' ? 2048 : normalized === 'medium' ? 1024 : 512);
+        next.thinkingConfig = { thinkingBudget: budget };
+        return next;
+    }
+
+    // 3. Anthropic 原生 Messages API（claude.js）：只关不开（新版 Opus 收到 {type:'enabled'} 会 400）
+    if (providerKey === 'anthropic') {
+        delete next.thinking;
+        if (isOff) {
+            next.thinking = { type: 'disabled' };
+        }
+        return next;
+    }
+
+    // 4. 其余 provider 统一按 THINKING_DIALECTS 处理
+    const p = BY_KEY[providerKey];
+    const dialectName = p?.thinking || 'none';
+    if (dialectName === 'none') return next;
+
+    if (dialectName === 'qwen') {
+        delete next.enable_thinking;
+    } else if (dialectName === 'disabled') {
+        delete next.thinking;
+    } else if (dialectName === 'openai') {
+        delete next.reasoning_effort;
+    } else if (dialectName === 'responses' || dialectName === 'openrouter') {
+        delete next.reasoning;
+    } else if (dialectName === 'gemini') {
+        if (next.extra_body?.google) {
+            delete next.extra_body.google.thinking_config;
+            if (Object.keys(next.extra_body.google).length === 0) delete next.extra_body.google;
+            if (Object.keys(next.extra_body).length === 0) delete next.extra_body;
+        }
+    }
+
+    if (normalized === 'auto') return next;
+
+    if (dialectName === 'openrouter' || dialectName === 'responses') {
+        next.reasoning = { effort: isOff ? 'none' : normalized };
+        return next;
+    }
+    if (dialectName === 'openai') {
+        next.reasoning_effort = isOff ? 'none' : normalized;
+        return next;
+    }
+
+    const dialect = THINKING_DIALECTS[dialectName];
+    const patch = dialect?.[isOff ? 'off' : 'low'];
+    if (patch) {
+        for (const [k, v] of Object.entries(clonePlain(patch))) {
+            if (k === 'extra_body' && next.extra_body && typeof next.extra_body === 'object') {
+                next.extra_body = {
+                    ...next.extra_body,
+                    ...v,
+                    google: { ...(next.extra_body.google || {}), ...(v.google || {}) },
+                };
+            } else {
+                next[k] = v;
+            }
+        }
+    }
+    return next;
+}
+
 // ── 思考旋钮的运行时自愈 ────────────────────────────────────────────────────
 //
 // ★2026-09-07 事故（实测于分发包）：OpenAI 的 reasoning.effort 档位**按模型分裂**，
@@ -374,4 +504,16 @@ export function catalogForPanel() {
     }));
 }
 
-export default { PROVIDERS, THINKING_DIALECTS, getProvider, listProviders, resolveThinking, hasThinkingSwitch, catalogForPanel };
+export default {
+    PROVIDERS,
+    THINKING_DIALECTS,
+    getProvider,
+    listProviders,
+    resolveThinking,
+    applyThinkingOverride,
+    clonePlain,
+    openaiReasoningCapable,
+    geminiThinkingCapable,
+    hasThinkingSwitch,
+    catalogForPanel,
+};

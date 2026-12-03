@@ -1,6 +1,7 @@
 import OpenAIApi from 'openai';
 import { getKey, hasKey } from '../utils/keys.js';
 import { strictFormat } from '../utils/text.js';
+import { applyThinkingOverride, clonePlain, healThinkingParams } from './providers.js';
 
 export class Qwen {
     static prefix = 'qwen';
@@ -15,16 +16,26 @@ export class Qwen {
         this.openai = new OpenAIApi(config);
     }
 
-    async sendRequest(turns, systemMessage, stop_seq='***') {
+    async sendRequest(turns, systemMessage, stop_seq='***', opts=undefined) {
+        if (opts === undefined && stop_seq && typeof stop_seq === 'object' && !Array.isArray(stop_seq)) {
+            opts = stop_seq;
+            stop_seq = '***';
+        }
         let messages = [{'role': 'system', 'content': systemMessage}].concat(turns);
 
         messages = strictFormat(messages);
 
+        const model = this.model_name || "qwen-plus";
+        const thinkingOverride = opts?.thinkingOverride;
+        const reqParams = thinkingOverride
+            ? applyThinkingOverride(this.params, 'qwen', thinkingOverride, { model })
+            : clonePlain(this.params);
+
         const pack = {
-            model: this.model_name || "qwen-plus",
+            model,
             messages,
             stop: stop_seq,
-            ...(this.params || {})
+            ...reqParams
         };
 
         let res = null;
@@ -40,11 +51,29 @@ export class Qwen {
         catch (err) {
             if ((err.message == 'Context length exceeded' || err.code == 'context_length_exceeded') && turns.length > 1) {
                 console.log('Context length exceeded, trying again with shorter context.');
-                return await this.sendRequest(turns.slice(1), systemMessage, stop_seq);
-            } else {
-                console.log(err);
-                res = 'My brain disconnected, try again.';
+                return await this.sendRequest(turns.slice(1), systemMessage, stop_seq, opts);
             }
+            if (thinkingOverride) {
+                const errMsg = String(err?.error?.message || err?.message || '');
+                const errParam = String(err?.param || err?.error?.param || '');
+                const isThinkingReject = Boolean(healThinkingParams(reqParams, err))
+                    || (err?.status === 400 && /thinking|enable_thinking|reasoning/i.test(`${errParam} ${errMsg}`));
+                if (isThinkingReject) {
+                    console.warn(`⚙️ Qwen 单次思考覆盖 "${thinkingOverride}" 不被接受，已回退基础参数重试…`);
+                    const { thinkingOverride: _drop, ...restOpts } = opts || {};
+                    return await this.sendRequest(turns, systemMessage, stop_seq, restOpts);
+                }
+            } else {
+                const healed = healThinkingParams(this.params, err);
+                if (healed && !this._thinkingHealed) {
+                    this._thinkingHealed = true;
+                    this.params = healed.params;
+                    console.warn(`⚙️ Qwen ${healed.note}。正在用新档位重试…`);
+                    return await this.sendRequest(turns, systemMessage, stop_seq, opts);
+                }
+            }
+            console.log(err);
+            res = 'My brain disconnected, try again.';
         }
         return res;
     }
