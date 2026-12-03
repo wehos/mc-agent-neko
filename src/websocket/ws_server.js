@@ -1085,7 +1085,7 @@ class WSMessageServer {
             mission_end: true,
             verified: opts && opts.verified === true,
             outcome_kind: opts && opts.outcome_kind,
-            requestKey: (opts && opts.requestKey) || this.currentRequestKey || null,
+            requestKey: (opts && opts.requestKey) || null,
         });
         this.currentTask = null;
         this.currentTaskId = null;
@@ -1448,10 +1448,16 @@ class WSMessageServer {
         // the frame as legacy/un-correlated and falls back to FIFO.
         const taskId = completionData.task_id || this.currentTaskId || null;
         const outcomeKind = this._resolveOutcomeKind(completionData);
-        const requestKey = completionData.requestKey
-            || (taskId ? this._taskIdToRequestKey.get(taskId) : null)
-            || this.currentRequestKey
-            || null;
+        const explicitRequestKey = (typeof completionData.requestKey === 'string' && completionData.requestKey.trim())
+            ? completionData.requestKey.trim()
+            : null;
+        const mappedRequestKey = taskId ? (this._taskIdToRequestKey.get(taskId) || null) : null;
+        const currentDelegation = this.currentRequestKey ? this._delegations.get(this.currentRequestKey) : null;
+        const canFallbackToCurrentKey = !taskId
+            || (currentDelegation ? currentDelegation.task_id === taskId : this.currentTaskId === taskId);
+        const requestKey = explicitRequestKey
+            || mappedRequestKey
+            || (canFallbackToCurrentKey ? (this.currentRequestKey || null) : null);
         const payload = {
             type: 'task_finished',
             status,
@@ -1473,11 +1479,18 @@ class WSMessageServer {
         // Broadcast to all connected clients with retry mechanism
         this.broadcastTaskCompletion(stamped);
 
-        // Once the completion is on the wire, the in-flight WS task is
-        // resolved — clear currentTaskId so a stale/late frame doesn't
-        // re-use the same id and confuse the plugin.
-        this.currentTaskId = null;
-        this.currentRequestKey = null;
+        // Once the completion is on the wire, clear currentTaskId / currentRequestKey
+        // only when this completion actually belongs to the current task — otherwise a
+        // queued legacy task finishing first would wipe out a newer delegated task's
+        // tracking fields.
+        const matchedCurrentTask = !taskId || this.currentTaskId === taskId;
+        if (matchedCurrentTask) {
+            this.currentTaskId = null;
+        }
+        if ((requestKey && this.currentRequestKey === requestKey)
+            || (!requestKey && matchedCurrentTask && canFallbackToCurrentKey)) {
+            this.currentRequestKey = null;
+        }
 
         console.log('Task completion broadcasted to all WebSocket clients');
     }

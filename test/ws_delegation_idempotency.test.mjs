@@ -420,3 +420,76 @@ test('getEventsAfter reports gap=true for after_cursor=0 when event buffer overf
     assert.equal(atBoundary.gap, false);
     assert.equal(atBoundary.events[0].cursor, 9);
 });
+
+test('legacy chat-loop completion does not inherit or finalize a newer delegated task requestKey', () => {
+    const server = new WSMessageServer(0);
+    const { agent } = makeFakeAgent({ missionEnabled: false });
+    server.agent = agent;
+    const { ws, sent } = makeFakeClient();
+    server.clients.add(ws);
+
+    // 1. Legacy task A (no requestKey) is injected first while MC_ADMIN_MISSION=0
+    server.handleMessage({
+        type: 'task',
+        task: 'say hello',
+        task_id: 'legacy-a',
+    }, ws);
+
+    // 2. While A is still running, delegated task B (with requestKey) is injected
+    server.handleMessage({
+        type: 'task',
+        task: 'mine 5 iron ore',
+        task_id: 'task-b',
+        requestKey: 'key-b',
+    }, ws);
+
+    assert.equal(server._delegations.get('key-b')?.status, 'running');
+    assert.equal(server.currentTaskId, 'task-b');
+    assert.equal(server.currentRequestKey, 'key-b');
+
+    // 3. Legacy task A completes first via markChatTaskComplete() (FIFO shifts 'legacy-a')
+    sent.length = 0;
+    server.markChatTaskComplete('Hello from legacy A!');
+
+    const legacyFrame = sent.find((m) => m.type === 'task_finished');
+    assert.ok(legacyFrame, 'legacy task A should emit task_finished');
+    assert.equal(legacyFrame.task_id, 'legacy-a');
+    assert.equal(legacyFrame.requestKey ?? null, null, 'unmapped legacy task must NOT inherit key-b');
+
+    // B's delegation record must still be running and untouched
+    const entryB = server._delegations.get('key-b');
+    assert.ok(entryB);
+    assert.equal(entryB.status, 'running');
+    assert.equal(entryB.terminalFrame, null);
+    assert.equal(server.currentTaskId, 'task-b');
+    assert.equal(server.currentRequestKey, 'key-b');
+
+    // 4. Retrying key-b still returns running status (not prematurely finalized with A's reply)
+    sent.length = 0;
+    server.handleMessage({
+        type: 'task',
+        task: 'mine 5 iron ore',
+        requestKey: 'key-b',
+    }, ws);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].type, 'task_status');
+    assert.equal(sent[0].status, 'running');
+    assert.equal(sent[0].result, null);
+
+    // 5. When B actually completes, its delegation record finalizes cleanly
+    sent.length = 0;
+    server.onTaskCompleted({
+        status: 'ok',
+        outcome_kind: 'reported',
+        message: 'Finished mining 5 iron ore',
+        score: null,
+        task_id: 'task-b',
+    });
+    const frameB = sent.find((m) => m.type === 'task_finished' && m.task_id === 'task-b');
+    assert.ok(frameB);
+    assert.equal(frameB.requestKey, 'key-b');
+    assert.equal(server._delegations.get('key-b')?.status, 'ok');
+    assert.equal(server._delegations.get('key-b')?.terminalFrame?.cursor, frameB.cursor);
+    assert.equal(server.currentTaskId, null);
+    assert.equal(server.currentRequestKey, null);
+});
