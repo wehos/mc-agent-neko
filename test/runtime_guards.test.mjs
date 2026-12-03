@@ -169,15 +169,19 @@ test('GoalProgressGuard detects repetitive movement, repeated observations, and 
     const afterWork = guard.action(goal, [{ skill: 'collectBlocks', at: [12, 64, 11] }]);
     assert.deepEqual(afterWork, {});
 
-    // Repeated observation digests trigger look notice
+    // Meaningful numeric changes produce distinct digests; volatile timestamps/durations normalize
     const d1 = observationDigest('Inventory: 3 oak_log, 2 dirt');
     const d2 = observationDigest('Inventory: 5 oak_log, 1 dirt');
-    assert.equal(d1, d2, 'observationDigest should normalize numbers');
+    assert.notEqual(d1, d2, 'observationDigest must preserve meaningful item counts');
 
-    guard.observe(goal, 'HP 20, pos 10 64 10');
-    guard.observe(goal, 'HP 19, pos 11 64 10');
-    guard.observe(goal, 'HP 18, pos 12 64 10');
-    const obsVerdict = guard.observe(goal, 'HP 17, pos 13 64 10');
+    const t1 = observationDigest('[12:00:01] HP 20, pos 10 64 10 (15ms)');
+    const t2 = observationDigest('[12:00:05] HP 20, pos 10 64 10 (42ms)');
+    assert.equal(t1, t2, 'observationDigest should normalize volatile clock times and durations');
+
+    guard.observe(goal, '[12:00:01] HP 20, pos 10 64 10');
+    guard.observe(goal, '[12:00:02] HP 20, pos 10 64 10');
+    guard.observe(goal, '[12:00:03] HP 20, pos 10 64 10');
+    const obsVerdict = guard.observe(goal, '[12:00:04] HP 20, pos 10 64 10');
     assert.ok(obsVerdict.notice, 'expected repeated observation notice');
 
     // Call budget
@@ -449,7 +453,7 @@ test('Cross-package: RuntimeGuards retryEvidence is consumed by EvidenceReflecti
         { write: (s) => { saved2 = s; } }
     );
     for (let i = 0; i < 3; i++) {
-        guards2.onCommandExecuted({ goalId: 'check', commandName: '!stats', output: `HP ${20 - i}, food 20`, pos: { x: 0, y: 64, z: 0 } });
+        guards2.onCommandExecuted({ goalId: 'check', commandName: '!stats', output: `[12:00:0${i}] HP 20, food 20`, pos: { x: 0, y: 64, z: 0 } });
     }
     const snap2 = guards2.getRetryEvidence();
     const ro = snap2.evidence.find(e => e.kind === 'readOnly');
@@ -767,4 +771,52 @@ test('PR #17 (4778020241): legacy MC_ADMIN_MISSION=0 clears pinned constraints o
         ['任务中已有约束'],
         'AdminMission-managed turn must NOT clear pinned constraints in handleMessage finally'
     );
+});
+
+test('PR #17 (4778219824): observationDigest preserves progressing counts and still detects unchanged timestamp-only polls', () => {
+    // Case 1: 13 successive !viewFurnace polls with increasing iron_ingot output must NOT trigger no-progress close
+    const guardsProgress = new RuntimeGuards({ closeAfter: 12 });
+    const goalId = 'smelt-iron';
+    for (let count = 1; count <= 13; count++) {
+        const verdict = guardsProgress.onCommandExecuted({
+            goalId,
+            commandName: '!viewFurnace',
+            rawCommand: '!viewFurnace',
+            output: `[12:00:${String(count).padStart(2, '0')}] Furnace status (elapsedMs=${20 + count}): input=${20 - count} raw_iron, fuel=4 coal, output=${count} iron_ingot`,
+            ok: true,
+            pos: { x: 10, y: 64, z: 10 },
+        });
+        assert.equal(verdict.close, undefined, `poll #${count} with increasing output must not close goal`);
+        assert.equal(verdict.notice, undefined, `poll #${count} with increasing output must not warn as repetitive`);
+    }
+
+    // Also verify health and inventory count changes produce distinct digests
+    assert.notEqual(
+        observationDigest('HP: 20/20, Food: 18/20'),
+        observationDigest('HP: 16/20, Food: 18/20'),
+        'health changes must yield distinct digests'
+    );
+    assert.notEqual(
+        observationDigest('Inventory: 2 iron_ingot, 8 cobblestone'),
+        observationDigest('Inventory: 3 iron_ingot, 8 cobblestone'),
+        'inventory count changes must yield distinct digests'
+    );
+
+    // Case 2: Unchanged read-only observations differing only by timestamps / volatile timing fields still trigger no-progress detection
+    const guardsStall = new RuntimeGuards({ closeAfter: 12 });
+    let lastVerdict = {};
+    for (let i = 0; i <= 12; i++) {
+        const tsIso = `2026-12-03T08:40:${String(i).padStart(2, '0')}.${String(100 + i)}Z`;
+        const out = `{"timestamp":"${tsIso}","ts":${1764751200000 + i * 1000},"elapsedMs":${30 + i},"uptime":"${100 + i}s","text":"[${String(i).padStart(2, '0')}:00:00] Furnace (${10 + i}ms): input=0, fuel=0, output=0 iron_ingot"}`;
+        lastVerdict = guardsStall.onCommandExecuted({
+            goalId: 'stalled-smelt',
+            commandName: '!viewFurnace',
+            rawCommand: '!viewFurnace',
+            output: out,
+            ok: true,
+            pos: { x: 10, y: 64, z: 10 },
+        });
+    }
+    assert.ok(lastVerdict.close, 'repeated unchanged observations with only volatile timestamp changes must trigger close');
+    assert.match(lastVerdict.close, /repeated look-arounds/);
 });

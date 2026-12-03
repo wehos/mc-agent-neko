@@ -217,8 +217,20 @@ export class NoopRounds {
     }
 }
 
+const VOLATILE_KV_RE = /(["']?\b(?:ts|timestamp|elapsed_?ms|duration_?ms|uptime(?:_?ms)?|time_?ms)\b["']?\s*[:=]\s*)(?:["'][^"']*["']|-?\d+(?:\.\d+)?(?:ms|s)?\b)/gi;
+const ISO_TIMESTAMP_RE = /\b\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/gi;
+const CLOCK_TIME_RE = /\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b/g;
+const DURATION_MS_RE = /\b\d+(?:\.\d+)?\s*ms\b/gi;
+
 export function observationDigest(text) {
-    const norm = String(text ?? '').replace(/\d+(\.\d+)?/g, '#').replace(/\s+/g, ' ').trim().slice(0, 4000);
+    const norm = String(text ?? '')
+        .replace(VOLATILE_KV_RE, '$1<ts>')
+        .replace(ISO_TIMESTAMP_RE, '<ts>')
+        .replace(CLOCK_TIME_RE, '<time>')
+        .replace(DURATION_MS_RE, '<ms>')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 4000);
     let h = 2166136261;
     for (let i = 0; i < norm.length; i++) {
         h ^= norm.charCodeAt(i);
