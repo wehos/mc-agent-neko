@@ -76,6 +76,7 @@ export class Agent {
         this._lastDamageSource = null;
         this._lastTurnResponseText = '';
         this._goalBudgetReached = null;
+        this._goalCloseReason = null;
         // ★2026-07-07 ADMIN MISSION (用户令): every admin command (WS 'task' + in-game chat) becomes a
         //   persistent highest-priority self-prompt mission (done/overridden/impossible/survival).
         //   Default ON; set MC_ADMIN_MISSION=0 to instantly revert to the legacy one-shot admin path
@@ -1257,6 +1258,8 @@ export class Agent {
         //   one-shot setup to avoid a double banner/preempt. Flag-OFF (or a non-mission admin turn)
         //   runs today's block byte-for-byte.
         const _missionManagedTurn = this._missionEnabled && this.adminMission && this.adminMission.turnManaged;
+        const _missionActive = !!(this._missionEnabled && this.adminMission && this.adminMission.isActive?.());
+        const _legacyAdminTask = source === 'admin' && !_missionManagedTurn && !_missionActive;
         const _entryMissionEpoch = (this._missionEnabled && this.adminMission) ? (this.adminMission._epoch || 0) : 0;
         if (source === 'admin' && !_missionManagedTurn) {
             try { this.bot._extIntentUntil = Date.now() + 300000; } catch (e) {}
@@ -1346,17 +1349,18 @@ export class Agent {
 
             // Handle other user messages
             if (source === 'admin' && typeof message === 'string' && message.trim()) {
+                if (_legacyAdminTask) {
+                    try { this.history?.clearConstraints?.(); } catch (_) {}
+                }
                 try { this.history?.pinConstraint?.(message.trim()); } catch (_) {}
             }
             await this.history.add(source, message);
             this.history.save();
 
-            const activeGoalId = this.self_prompter && this.self_prompter.isActive()
-                ? (this.self_prompter.prompt || null)
-                : null;
             this._lastTurnResponseText = '';
             if (self_prompt) {
                 this._goalBudgetReached = null;
+                this._goalCloseReason = null;
             }
 
             if (!self_prompt && this.self_prompter.isActive()) // message is from user during self-prompting
@@ -1434,16 +1438,23 @@ export class Agent {
                             used_command = true;
                             if (execute_res) {
                                 this.history.add('system', execute_res);
+                                let guardClosed = false;
                                 try {
                                     const verdict = this.runtimeGuards?.onCommandExecuted({
-                                        goalId: activeGoalId,
+                                        goalId: currentGoalId,
                                         commandName: cname,
                                         rawCommand: cstr,
                                         output: execute_res,
                                         pos: this.bot?.entity?.position,
                                     });
                                     if (verdict?.notice) this.history.add('system', verdict.notice);
+                                    if (verdict?.close) {
+                                        console.warn(`[runtimeGuards] Goal progress guard closed goal: ${verdict.close}`);
+                                        this._goalCloseReason = verdict.close;
+                                        guardClosed = true;
+                                    }
                                 } catch (_) {}
+                                if (guardClosed) { batch_broke = true; break; }
                             }
                             else { batch_broke = true; break; }   // 动作被打断(falsy) → 停批, 交回上层
                         }
@@ -1497,16 +1508,23 @@ export class Agent {
 
                         if (execute_res) {
                             this.history.add('system', execute_res);
+                            let guardClosed = false;
                             try {
                                 const verdict = this.runtimeGuards?.onCommandExecuted({
-                                    goalId: activeGoalId,
+                                    goalId: currentGoalId,
                                     commandName: command_name,
                                     rawCommand: res,
                                     output: execute_res,
                                     pos: this.bot?.entity?.position,
                                 });
                                 if (verdict?.notice) this.history.add('system', verdict.notice);
+                                if (verdict?.close) {
+                                    console.warn(`[runtimeGuards] Goal progress guard closed goal: ${verdict.close}`);
+                                    this._goalCloseReason = verdict.close;
+                                    guardClosed = true;
+                                }
                             } catch (_) {}
+                            if (guardClosed) break;
                         }
                         else
                             break;
@@ -1539,6 +1557,10 @@ export class Agent {
             //   owned by AdminMission.end() (fires exactly once at TRUE mission end, not per-turn).
             //   So skip this legacy one-shot completion entirely. Flag-OFF path unchanged.
             if (source === 'admin' && !_missionManagedTurn) {
+                if (_legacyAdminTask) {
+                    try { this.history?.clearConstraints?.(); } catch (_) {}
+                    try { this.history?.save?.(); } catch (_) {}
+                }
                 // ★外部意图独占: 本 admin chat-loop 结束(gpt-5.4-mini 判定完成)→ 释放让位戳, 内核恢复自主派发。
                 try { this.bot._extIntentUntil = 0; } catch (e) {}
                 // ★用户令: 提示指令回合结束、回到自主行动。

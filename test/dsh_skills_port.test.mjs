@@ -586,6 +586,20 @@ test('queries !entities filters wall-occluded mobs via hasLineOfSight and dedupl
     resetReadoutGate(agent, '!entities');
     const third = entitiesCmd.perform(agent);
     assert.match(third, /1 cow\(s\)/);
+
+    // bypassReadoutGate: true always returns full readout and never pollutes gate
+    resetReadoutGate(agent);
+    const bypassed1 = entitiesCmd.perform(agent, { bypassReadoutGate: true });
+    const bypassed2 = entitiesCmd.perform(agent, { bypassReadoutGate: true });
+    assert.match(bypassed1, /1 cow\(s\)/);
+    assert.match(bypassed2, /1 cow\(s\)/);
+    assert.doesNotMatch(bypassed2, /unchanged/i);
+
+    const firstExplicit = entitiesCmd.perform(agent);
+    assert.match(firstExplicit, /1 cow\(s\)/);
+    assert.doesNotMatch(firstExplicit, /unchanged/i);
+    const secondExplicit = entitiesCmd.perform(agent);
+    assert.match(secondExplicit, /unchanged since last readout/i);
 });
 
 // ── 7. scripts/gen_viewer_assets.py presence & structure ──────────────────────

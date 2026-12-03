@@ -77,7 +77,9 @@ test('WS task frame with requestKey enforces goalHash idempotency and attach-on-
     assert.ok(accepted, 'should emit task_accepted');
     assert.equal(accepted.requestKey, 'rk-iron-1');
     assert.equal(accepted.task_id, 't-100');
-    assert.equal(accepted.run_id, 1);
+    assert.equal(typeof server.runId, 'string');
+    assert.ok(server.runId.length > 0);
+    assert.equal(accepted.run_id, server.runId);
     assert.equal(accepted.cursor, 1);
     assert.equal(accepted.goal_hash, server.goalHash('mine 5 iron ore'));
 
@@ -97,7 +99,7 @@ test('WS task frame with requestKey enforces goalHash idempotency and attach-on-
     assert.equal(sent[0].replayed, true);
     assert.equal(sent[0].status, 'running');
     assert.equal(sent[0].task_id, 't-100');
-    assert.equal(sent[0].run_id, 1);
+    assert.equal(sent[0].run_id, server.runId);
     assert.equal(sent[0].cursor, 1);
 
     // 3. Same requestKey + different goal is rejected with REQUEST_KEY_CONFLICT
@@ -147,21 +149,25 @@ test('monotonic run_id + cursor event stream supports reconnect resume, dedup, a
     const { ws, sent } = makeFakeClient();
     server.clients.add(ws);
 
+    const initialRunId = server.runId;
+    assert.equal(typeof initialRunId, 'string');
+    assert.match(initialRunId, /^run-[a-f0-9]+-1$/);
+
     server.broadcast({ type: 'log', message: 'step 1' });
     server.broadcast({ type: 'log', message: 'step 2' });
     server.broadcast({ type: 'alert', message: 'low hp' });
 
     assert.equal(sent.length, 3);
-    assert.deepEqual(sent.map((e) => e.run_id), [1, 1, 1]);
+    assert.deepEqual(sent.map((e) => e.run_id), [initialRunId, initialRunId, initialRunId]);
     assert.deepEqual(sent.map((e) => e.cursor), [1, 2, 3]);
 
     // Client reconnects after cursor 1 → receives only cursors 2 and 3 (deduped)
     const reconnectClient = makeFakeClient();
-    server.handleReconnection(reconnectClient.ws, { run_id: 1, after_cursor: 1 });
+    server.handleReconnection(reconnectClient.ws, { run_id: initialRunId, after_cursor: 1 });
     assert.equal(reconnectClient.sent.length, 1);
     const replay = reconnectClient.sent[0];
     assert.equal(replay.type, 'events_replay');
-    assert.equal(replay.run_id, 1);
+    assert.equal(replay.run_id, initialRunId);
     assert.equal(replay.run_changed, false);
     assert.equal(replay.gap, false);
     assert.deepEqual(replay.events.map((e) => e.cursor), [2, 3]);
@@ -169,20 +175,21 @@ test('monotonic run_id + cursor event stream supports reconnect resume, dedup, a
 
     // Explicit resume_events message at latest cursor returns empty list (no duplicates)
     reconnectClient.sent.length = 0;
-    server.handleMessage({ type: 'resume_events', run_id: 1, after_cursor: 3 }, reconnectClient.ws);
+    server.handleMessage({ type: 'resume_events', run_id: initialRunId, after_cursor: 3 }, reconnectClient.ws);
     assert.equal(reconnectClient.sent.length, 1);
     assert.equal(reconnectClient.sent[0].events.length, 0);
     assert.equal(reconnectClient.sent[0].next_cursor, 3);
 
-    // Starting a new run strictly increments run_id and resets cursor
+    // Starting a new run strictly advances run_id and resets cursor
     const newRunId = server.startNewRun();
-    assert.equal(newRunId, 2);
+    assert.notEqual(newRunId, initialRunId);
+    assert.match(newRunId, /^run-[a-f0-9]+-2$/);
     server.broadcast({ type: 'log', message: 'fresh run event' });
 
     reconnectClient.sent.length = 0;
-    server.handleMessage({ type: 'resume_events', run_id: 1, after_cursor: 3 }, reconnectClient.ws);
+    server.handleMessage({ type: 'resume_events', run_id: initialRunId, after_cursor: 3 }, reconnectClient.ws);
     assert.equal(reconnectClient.sent[0].run_changed, true);
-    assert.equal(reconnectClient.sent[0].run_id, 2);
+    assert.equal(reconnectClient.sent[0].run_id, newRunId);
     assert.equal(reconnectClient.sent[0].gap, true);
     assert.deepEqual(reconnectClient.sent[0].events.map((e) => e.cursor), [1]);
 });
@@ -200,7 +207,7 @@ test('task_finished distinguishes outcome_kind reported vs completed with run_id
     const chatFrame = sent.find((m) => m.type === 'task_finished' && m.task_id === 'chat-1');
     assert.ok(chatFrame);
     assert.equal(chatFrame.outcome_kind, 'reported');
-    assert.equal(chatFrame.run_id, 1);
+    assert.equal(chatFrame.run_id, server.runId);
     assert.ok(Number.isInteger(chatFrame.cursor) && chatFrame.cursor > 0);
 
     // 2. Mission end from LLM !endGoal (unverified) → outcome_kind: 'reported'
@@ -209,7 +216,7 @@ test('task_finished distinguishes outcome_kind reported vs completed with run_id
     const missionReported = sent.find((m) => m.type === 'task_finished' && m.task_id === 'm-1');
     assert.ok(missionReported);
     assert.equal(missionReported.outcome_kind, 'reported');
-    assert.equal(missionReported.run_id, 1);
+    assert.equal(missionReported.run_id, server.runId);
     assert.ok(missionReported.cursor > chatFrame.cursor);
 
     // 3. Verified mission end → outcome_kind: 'completed'
@@ -235,7 +242,7 @@ test('task_finished distinguishes outcome_kind reported vs completed with run_id
     assert.ok(dupFrame);
     assert.equal(dupFrame.status, 'duplicate');
     assert.equal(dupFrame.outcome_kind, 'reported');
-    assert.equal(dupFrame.run_id, 1);
+    assert.equal(dupFrame.run_id, server.runId);
     assert.ok(dupFrame.cursor > evalFrame.cursor);
 });
 
@@ -321,4 +328,54 @@ test('ackDuplicateTask finalizes delegation record via task_id lookup so retryin
     assert.equal(sent[0].status, 'duplicate');
     assert.equal(sent[0].result.cursor, autoDropped.cursor);
     assert.equal(sent[0].message, '相同指令已在执行中，请勿重发。');
+});
+
+test('restarted WSMessageServer gets a distinct run_id so reconnecting clients with old cursor receive new alerts', () => {
+    const server1 = new WSMessageServer(0);
+    for (let i = 1; i <= 10; i++) {
+        server1.broadcast({ type: 'log', message: `old-process event ${i}` });
+    }
+    const oldRunId = server1.runId;
+    assert.equal(server1.cursor, 10);
+
+    // Simulate process restart with a brand new WSMessageServer instance
+    const server2 = new WSMessageServer(0);
+    assert.notEqual(server2.runId, oldRunId, 'restarted server must have a distinct run_id');
+    server2.broadcast({ type: 'alert', message: 'creeper behind you' });
+    assert.equal(server2.cursor, 1);
+
+    // 1. Direct getEventsAfter with old server's run_id and cursor 10
+    const page = server2.getEventsAfter({ run_id: oldRunId, after_cursor: 10 });
+    assert.equal(page.run_changed, true);
+    assert.equal(page.gap, true);
+    assert.equal(page.run_id, server2.runId);
+    assert.equal(page.requested_run_id, oldRunId);
+    assert.equal(page.after_cursor, 0);
+    assert.equal(page.next_cursor, 1);
+    assert.equal(page.events.length, 1);
+    assert.equal(page.events[0].type, 'alert');
+    assert.equal(page.events[0].message, 'creeper behind you');
+    assert.equal(page.events[0].run_id, server2.runId);
+    assert.equal(page.events[0].cursor, 1);
+
+    // 2. resume_events over WS message path
+    const reconnectClient = makeFakeClient();
+    server2.handleMessage({ type: 'resume_events', run_id: oldRunId, after_cursor: 10 }, reconnectClient.ws);
+    assert.equal(reconnectClient.sent.length, 1);
+    const replay = reconnectClient.sent[0];
+    assert.equal(replay.type, 'events_replay');
+    assert.equal(replay.run_changed, true);
+    assert.equal(replay.gap, true);
+    assert.equal(replay.run_id, server2.runId);
+    assert.equal(replay.events.length, 1);
+    assert.equal(replay.events[0].message, 'creeper behind you');
+
+    // 3. handleReconnection path (used by WS upgrade query params)
+    reconnectClient.sent.length = 0;
+    server2.handleReconnection(reconnectClient.ws, { run_id: oldRunId, after_cursor: 10 });
+    assert.equal(reconnectClient.sent.length, 1);
+    assert.equal(reconnectClient.sent[0].run_changed, true);
+    assert.equal(reconnectClient.sent[0].gap, true);
+    assert.equal(reconnectClient.sent[0].events.length, 1);
+    assert.equal(reconnectClient.sent[0].events[0].message, 'creeper behind you');
 });

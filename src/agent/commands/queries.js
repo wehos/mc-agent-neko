@@ -47,7 +47,10 @@ export function resetReadoutGate(agent, kind) {
     if (gate) gate.reset(kind);
 }
 
-function _applyReadoutGate(agent, kind, res) {
+function _applyReadoutGate(agent, kind, res, options) {
+    if (options && options.bypassReadoutGate) {
+        return pad(res);
+    }
     const gate = _getAgentReadoutGate(agent);
     if (gate && gate.duplicate(kind, res)) {
         return pad(`${kind}: unchanged since last readout (already reported within 120s).`);
@@ -112,7 +115,7 @@ export const queryList = [
     {
         name: "!inventory",
         description: "Get your bot's inventory.",
-        perform: function (agent) {
+        perform: function (agent, options) {
             let bot = agent.bot;
             let inventory = world.getInventoryCounts(bot);
             let res = 'INVENTORY';
@@ -143,13 +146,13 @@ export const queryList = [
             if (!helmet && !chestplate && !leggings && !boots)
                 res += 'Nothing';
 
-            return _applyReadoutGate(agent, '!inventory', res);
+            return _applyReadoutGate(agent, '!inventory', res, options);
         }
     },
     {
         name: "!nearbyBlocks",
         description: "Get the blocks near the bot.",
-        perform: function (agent) {
+        perform: function (agent, options) {
             let bot = agent.bot;
             let res = 'NEARBY_BLOCKS';
             let blocks = world.getNearestBlocks(bot);
@@ -172,13 +175,13 @@ export const queryList = [
                 res += '\n- ' + world.getSurroundingBlocks(bot).join('\n- ');
                 res += `\n- First Solid Block Above Head: ${world.getFirstBlockAboveHead(bot, null, 32)}`;
             }
-            return _applyReadoutGate(agent, '!nearbyBlocks', res);
+            return _applyReadoutGate(agent, '!nearbyBlocks', res, options);
         }
     },
     {
         name: "!craftable",
         description: "Get the craftable items with the bot's inventory.",
-        perform: function (agent) {
+        perform: function (agent, options) {
             let craftable = world.getCraftableItems(agent.bot);
             let res = 'CRAFTABLE_ITEMS';
             for (const item of craftable) {
@@ -187,13 +190,13 @@ export const queryList = [
             if (res == 'CRAFTABLE_ITEMS') {
                 res += ': none';
             }
-            return _applyReadoutGate(agent, '!craftable', res);
+            return _applyReadoutGate(agent, '!craftable', res, options);
         }
     },
     {
         name: "!entities",
         description: "Get the nearby players and entities.",
-        perform: function (agent) {
+        perform: function (agent, options) {
             let bot = agent.bot;
             let res = 'NEARBY_ENTITIES';
             let players = world.getNearbyPlayerNames(bot);
@@ -271,7 +274,7 @@ export const queryList = [
             if (res == 'NEARBY_ENTITIES') {
                 res += ': none';
             }
-            return _applyReadoutGate(agent, '!entities', res);
+            return _applyReadoutGate(agent, '!entities', res, options);
         }
     },
     {

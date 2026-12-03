@@ -5,6 +5,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 import { Prompter, isStaticPrefixOrdered } from '../src/models/prompter.js';
+import { executeCommand, getCommand } from '../src/agent/commands/index.js';
+import Vec3 from 'vec3';
 import { EvidenceReflection, normalizeEvidenceSnapshot } from '../src/models/evidence_reflection.js';
 import { applyThinkingOverride, getProvider } from '../src/models/providers.js';
 import { OpenAICompatible } from '../src/models/openai_compatible.js';
@@ -97,6 +99,117 @@ test('changing dynamic state ($SELF_PROMPT/$MEMORY/$STATS/$INVENTORY) preserves 
     assert.equal(cut1, cut2);
     assert.equal(round1.slice(0, cut1), round2.slice(0, cut2));
     assert.notEqual(round1.slice(cut1), round2.slice(cut2));
+});
+
+test('Prompter.replaceStrings preserves full $STATS/$INVENTORY across turns without polluting readout gate', async () => {
+    const pos = new Vec3(10, 64, 10);
+    const cow = { id: 1, name: 'cow', type: 'mob', position: new Vec3(13, 64, 10), height: 1.4 };
+    const bot = {
+        username: 'NekoBot',
+        entity: { position: pos, height: 1.8 },
+        entities: { 1: cow },
+        players: {},
+        game: { gameMode: 'survival' },
+        health: 20,
+        food: 18,
+        rainState: 0,
+        thunderState: 0,
+        time: { timeOfDay: 1000 },
+        world: { getBiome: () => 1 },
+        modes: { getMiniDocs: () => 'MODES: self_preservation(ON)' },
+        inventory: {
+            slots: [
+                null, null, null, null, null,
+                null, null, null, null,
+                { name: 'oak_log', count: 12 },
+                { name: 'iron_pickaxe', count: 1 },
+            ],
+            items: () => [
+                { name: 'oak_log', count: 12 },
+                { name: 'iron_pickaxe', count: 1 },
+            ],
+        },
+        findBlocks: () => [new Vec3(10, 63, 10)],
+        blockAt: (p) => {
+            if (Math.floor(p.y) === 63) return { name: 'grass_block', boundingBox: 'block', metadata: 0 };
+            return { name: 'air', boundingBox: 'empty', metadata: 0 };
+        },
+    };
+    const agent = {
+        name: 'NekoBot',
+        bot,
+        isIdle: () => true,
+        actions: { currentActionLabel: 'Idle' },
+        history: { memory: '' },
+        self_prompter: { isStopped: () => true, prompt: '' },
+        npc: {},
+    };
+
+    const fakePrompter = Object.create(Prompter.prototype);
+    fakePrompter.agent = agent;
+
+    // !stats and !nearbyBlocks depend on module-level mcdata (initialized only after mineflayer login);
+    // stub them minimally in this offline test while keeping !inventory and !entities 100% real,
+    // and assert !nearbyBlocks receives { bypassReadoutGate: true } from Prompter.replaceStrings.
+    const statsCmd = getCommand('!stats');
+    const nearbyBlocksCmd = getCommand('!nearbyBlocks');
+    const origStatsPerform = statsCmd.perform;
+    const origNearbyPerform = nearbyBlocksCmd.perform;
+    const nearbyBlocksOptsSeen = [];
+    statsCmd.perform = (_agent, opts) => {
+        assert.equal(opts?.bypassReadoutGate, true, '!stats prompt render should pass bypassReadoutGate');
+        return '\nSTATS\n- Health: 20 / 20\n';
+    };
+    nearbyBlocksCmd.perform = (_agent, opts) => {
+        nearbyBlocksOptsSeen.push(opts);
+        return '\nNEARBY_BLOCKS\n- grass_block\n';
+    };
+
+    try {
+        const template = 'Stats:\n$STATS\nInv:\n$INVENTORY';
+
+        // Consecutive prompt renders must both include full inventory, entities, and nearby blocks
+        const render1 = await fakePrompter.replaceStrings(template, []);
+        const render2 = await fakePrompter.replaceStrings(template, []);
+
+        for (const rendered of [render1, render2]) {
+            assert.match(rendered, /oak_log: 12/);
+            assert.match(rendered, /iron_pickaxe: 1/);
+            assert.match(rendered, /1 cow\(s\)/);
+            assert.match(rendered, /grass_block/);
+            assert.doesNotMatch(rendered, /unchanged/i);
+        }
+        assert.equal(nearbyBlocksOptsSeen.length, 2);
+        assert.ok(nearbyBlocksOptsSeen.every((o) => o && o.bypassReadoutGate === true));
+
+        // First explicit !inventory after prompt renders must still return full readout (gate unpolluted)
+        const inv1 = await executeCommand(agent, '!inventory');
+        assert.match(inv1, /oak_log: 12/);
+        assert.match(inv1, /iron_pickaxe: 1/);
+        assert.doesNotMatch(inv1, /unchanged/i);
+
+        // Second consecutive unchanged explicit !inventory must deduplicate
+        const inv2 = await executeCommand(agent, '!inventory');
+        assert.match(inv2, /unchanged since last readout/i);
+
+        // Same isolation check for !entities rendered inside $STATS
+        const ent1 = await executeCommand(agent, '!entities');
+        assert.match(ent1, /1 cow\(s\)/);
+        assert.doesNotMatch(ent1, /unchanged/i);
+        const ent2 = await executeCommand(agent, '!entities');
+        assert.match(ent2, /unchanged since last readout/i);
+
+        // Even after explicit commands populate the gate, prompt rendering still returns full readouts
+        const render3 = await fakePrompter.replaceStrings(template, []);
+        assert.match(render3, /oak_log: 12/);
+        assert.match(render3, /iron_pickaxe: 1/);
+        assert.match(render3, /1 cow\(s\)/);
+        assert.match(render3, /grass_block/);
+        assert.doesNotMatch(render3, /unchanged/i);
+    } finally {
+        statsCmd.perform = origStatsPerform;
+        nearbyBlocksCmd.perform = origNearbyPerform;
+    }
 });
 
 // ── 2. EvidenceReflection 结构化证据与冷却 ───────────────────────────────────

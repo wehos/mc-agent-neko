@@ -1,5 +1,5 @@
 import { WebSocketServer } from 'ws';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'fs';
 import { serverProxy } from '../agent/mindserver_proxy.js';
 
@@ -107,7 +107,11 @@ class WSMessageServer {
         this.nanWarningLogged = false; // Track if NaN warning has been logged
 
         // Monotonic run_id + cursor event stream & requestKey delegation registry
-        this.runId = 1;
+        // Include a per-instance random boot ID so restarted servers never collide
+        // with a previous process's run_id and cursor space.
+        this._bootId = randomUUID().replace(/-/g, '').slice(0, 12);
+        this._runSeq = 1;
+        this.runId = `run-${this._bootId}-${this._runSeq}`;
         this.cursor = 0;
         this._eventLog = [];
         this._maxEventLog = 512;
@@ -121,7 +125,8 @@ class WSMessageServer {
     }
 
     startNewRun() {
-        this.runId += 1;
+        this._runSeq += 1;
+        this.runId = `run-${this._bootId}-${this._runSeq}`;
         this.cursor = 0;
         this._eventLog = [];
         return this.runId;
@@ -139,9 +144,16 @@ class WSMessageServer {
             || type === 'error';
     }
 
+    _hasEventStamp(payload) {
+        if (!payload || typeof payload !== 'object') return false;
+        const hasRunId = (typeof payload.run_id === 'string' && payload.run_id.length > 0)
+            || Number.isInteger(payload.run_id);
+        return hasRunId && Number.isInteger(payload.cursor);
+    }
+
     _recordEvent(payload) {
         if (!payload || typeof payload !== 'object') return payload;
-        if (Number.isInteger(payload.run_id) && Number.isInteger(payload.cursor)) {
+        if (this._hasEventStamp(payload)) {
             return payload;
         }
         this.cursor += 1;
@@ -348,7 +360,7 @@ class WSMessageServer {
                     const url = new URL(req.url, 'http://localhost');
                     const qRun = url.searchParams.get('run_id');
                     const qCursor = url.searchParams.get('after_cursor') ?? url.searchParams.get('cursor');
-                    if (qRun !== null && /^\d+$/.test(qRun)) reconnectOpts.run_id = parseInt(qRun, 10);
+                    if (qRun !== null && qRun.trim() !== '') reconnectOpts.run_id = qRun.trim();
                     if (qCursor !== null && /^\d+$/.test(qCursor)) reconnectOpts.after_cursor = parseInt(qCursor, 10);
                 }
             } catch (e) {}
@@ -1253,7 +1265,7 @@ class WSMessageServer {
 
     // Handle reconnection by replaying missed events by cursor, or falling back to legacy 30s completion replay
     handleReconnection(ws, opts = {}) {
-        if (opts && (opts.after_cursor != null || opts.cursor != null)) {
+        if (opts && (opts.run_id != null || opts.after_cursor != null || opts.cursor != null)) {
             const page = this.getEventsAfter({
                 run_id: opts.run_id ?? null,
                 after_cursor: opts.after_cursor ?? opts.cursor ?? 0,
@@ -1724,7 +1736,7 @@ class WSMessageServer {
 
     broadcast(data) {
         if (data && typeof data === 'object' && this._isCursorEventType(data.type)
-            && !(Number.isInteger(data.run_id) && Number.isInteger(data.cursor))) {
+            && !this._hasEventStamp(data)) {
             data = this._recordEvent(data);
         }
         // ★2026-07-07 用户令: 每条对外(→外部 LLM)的 WS 消息原文都镜像进公屏 chat, 供肉眼 debug

@@ -565,3 +565,206 @@ test('PR #17: Agent.handleMessage + SelfPrompter strictly enforce MC_MAX_GOAL_CA
     assert.equal(promptConvoCalls2, 1, 'bounded repair turn must not exceed MC_MAX_GOAL_CALLS (1)');
     assert.equal(agent2.self_prompter.isStopped(), true, 'SelfPrompter without owner must stop when budget is reached');
 });
+
+test('PR #17 (4778020236): GoalProgressGuard terminal close verdict breaks command loop and stops/escalates SelfPrompter', async () => {
+    const { readFileSync } = await import('node:fs');
+    const vm = await import('node:vm');
+    const agentUrl = new URL('../src/agent/agent.js', import.meta.url);
+    const source = readFileSync(agentUrl, 'utf8')
+        .replace(/^import .*;\r?\n/gm, '')
+        .replace('export class Agent', 'class Agent');
+    const context = vm.createContext({
+        console, setTimeout, clearTimeout, Date,
+        process: { env: { DEBUG_CHAT: '0', MC_ADMIN_MULTICMD: '1' } },
+        settings: { max_commands: -1, show_command_syntax: 'none', only_chat_with: [], speak: false, chat_ingame: false },
+        handleTranslation: async (m) => m,
+        handleEnglishTranslation: async (m) => m,
+        containsCommand: (text) => {
+            const m = String(text || '').match(/![a-zA-Z]+/);
+            return m ? m[0] : null;
+        },
+        parseCommandStrings: (text) => String(text || '').match(/![a-zA-Z]+(?:\([^)]*\))?/g) || [],
+        truncCommandMessage: (m) => m,
+        truncCommandMessageMulti: (m) => m,
+        commandExists: () => true,
+        isAction: () => false,
+        executeCommand: async () => 'Moved to (10, 64, 10)',
+        convoManager: { isOtherAgent: () => false, responseScheduledFor: () => false, inConversation: () => false },
+        sendOutputToServer: () => {},
+        wsServer: { broadcastAgentResponse: () => {}, markChatTaskComplete: () => {} },
+    });
+    new vm.Script(`${source}\nglobalThis.TestAgent = Agent;`, { filename: agentUrl.pathname }).runInContext(context);
+
+    // Case 1: Single-command branch with unlimited maxGoalCalls=0 and closeAfter=3, owned by AdminMission
+    let promptCalls1 = 0;
+    const ownerReasons = [];
+    const agent1 = Object.create(context.TestAgent.prototype);
+    agent1.name = 'Neko';
+    agent1.shut_up = false;
+    agent1.supervised_skill = false;
+    agent1._missionEnabled = false;
+    agent1._goalBudgetReached = null;
+    agent1._goalCloseReason = null;
+    agent1.bot = { modes: { flushBehaviorLog: () => '' }, chat: () => {}, entity: { position: { x: 10, y: 64, z: 10 } } };
+    agent1.actions = { stop: async () => {} };
+    agent1.checkTaskDone = async () => false;
+    agent1.runtimeGuards = new RuntimeGuards({ maxGoalCalls: 0, closeAfter: 3, movement: { window: 2, radius: 24, cellSize: 16 } });
+    agent1.history = { add: async () => {}, save: () => {}, getHistory: () => [{ role: 'user', content: 'goal' }] };
+    agent1.prompter = {
+        profile: {},
+        promptConvo: async () => {
+            promptCalls1++;
+            if (promptCalls1 > 10) throw new Error('infinite loop not broken');
+            return '!goToCoordinates(10, 64, 10)';
+        },
+    };
+    agent1.self_prompter = new SelfPrompter(agent1);
+    agent1.self_prompter.cooldown = 1;
+    agent1.self_prompter.owner = {
+        onNoProgress: async (reason) => { ownerReasons.push(reason); },
+    };
+    agent1.self_prompter.prompt = '去远处找铁矿';
+    agent1.self_prompter.state = 1;
+
+    await agent1.self_prompter.startLoop();
+
+    assert.equal(promptCalls1, 3, 'single-command loop must break immediately on closeAfter=3 verdict');
+    assert.equal(ownerReasons.length, 1, 'SelfPrompter must hand off terminal close verdict to owner.onNoProgress');
+    assert.match(String(ownerReasons[0]), /movement-only actions/, 'onNoProgress must receive the close reason');
+    assert.equal(agent1.self_prompter.loop_active, false);
+
+    // Case 2: Multi-command batch branch without owner must break mid-batch and stop SelfPrompter
+    let promptCalls2 = 0;
+    let execCount2 = 0;
+    context.executeCommand = async () => { execCount2++; return 'Moved to (10, 64, 10)'; };
+    const agent2 = Object.create(context.TestAgent.prototype);
+    agent2.name = 'Neko';
+    agent2.shut_up = false;
+    agent2.supervised_skill = false;
+    agent2._missionEnabled = false;
+    agent2._goalBudgetReached = null;
+    agent2._goalCloseReason = null;
+    agent2.bot = {
+        _extIntentUntil: Date.now() + 60000,
+        modes: { flushBehaviorLog: () => '' },
+        chat: () => {},
+        entity: { position: { x: 10, y: 64, z: 10 } },
+    };
+    agent2.actions = { stop: async () => {} };
+    agent2.checkTaskDone = async () => false;
+    agent2.runtimeGuards = new RuntimeGuards({ maxGoalCalls: 0, closeAfter: 2, movement: { window: 2, radius: 24, cellSize: 16 } });
+    agent2.history = { add: async () => {}, save: () => {}, getHistory: () => [{ role: 'user', content: 'goal' }] };
+    agent2.prompter = {
+        profile: {},
+        promptConvo: async () => {
+            promptCalls2++;
+            if (promptCalls2 > 5) throw new Error('infinite batch loop not broken');
+            return '!goToCoordinates(10, 64, 10) !goToCoordinates(11, 64, 10) !goToCoordinates(12, 64, 10)';
+        },
+    };
+    agent2.self_prompter = new SelfPrompter(agent2);
+    agent2.self_prompter.cooldown = 1;
+    agent2.self_prompter.prompt = '批量移动防死循环';
+    agent2.self_prompter.state = 1;
+
+    await agent2.self_prompter.startLoop();
+
+    assert.equal(promptCalls2, 1, 'batch loop must not start another LLM round after verdict.close');
+    assert.equal(execCount2, 2, 'batch loop must stop mid-batch once closeAfter=2 triggers');
+    assert.equal(agent2.self_prompter.isStopped(), true, 'unowned SelfPrompter must stop on verdict.close');
+});
+
+test('PR #17 (4778020241): legacy MC_ADMIN_MISSION=0 clears pinned constraints on finish without leaking or breaking AdminMission', async () => {
+    const { readFileSync } = await import('node:fs');
+    const vm = await import('node:vm');
+    const agentUrl = new URL('../src/agent/agent.js', import.meta.url);
+    const source = readFileSync(agentUrl, 'utf8')
+        .replace(/^import .*;\r?\n/gm, '')
+        .replace('export class Agent', 'class Agent');
+    let completedCount = 0;
+    const context = vm.createContext({
+        console, setTimeout, clearTimeout, Date,
+        process: { env: { DEBUG_CHAT: '0', MC_ADMIN_MISSION: '0' } },
+        settings: { max_commands: 1, show_command_syntax: 'none', only_chat_with: [], speak: false, chat_ingame: false },
+        handleTranslation: async (m) => m,
+        handleEnglishTranslation: async (m) => m,
+        containsCommand: () => null,
+        commandExists: () => false,
+        convoManager: { isOtherAgent: () => false, responseScheduledFor: () => false, inConversation: () => false },
+        sendOutputToServer: () => {},
+        wsServer: {
+            broadcastAgentResponse: () => {},
+            markChatTaskComplete: () => { completedCount++; },
+        },
+    });
+    new vm.Script(`${source}\nglobalThis.TestAgent = Agent;`, { filename: agentUrl.pathname }).runInContext(context);
+
+    const makeHistory = (initial = []) => {
+        const state = { pinned: [...initial], savedSnapshots: [] };
+        return {
+            state,
+            add: async () => {},
+            save: () => { state.savedSnapshots.push([...state.pinned]); },
+            getHistory: () => [{ role: 'user', content: 'hi' }],
+            pinConstraint: (t) => {
+                const s = String(t || '').trim();
+                if (s && !state.pinned.includes(s)) state.pinned.push(s);
+            },
+            clearConstraints: () => { state.pinned = []; },
+            getPinnedConstraints: () => [...state.pinned],
+        };
+    };
+
+    // Case 1: MC_ADMIN_MISSION=0 (legacy) clears stale constraints before pinning and clears + saves on finish
+    const observedDuringPrompt = [];
+    const agent = Object.create(context.TestAgent.prototype);
+    agent.name = 'Neko';
+    agent.shut_up = false;
+    agent.supervised_skill = false;
+    agent._missionEnabled = false;
+    agent.bot = { modes: { flushBehaviorLog: () => '' }, chat: () => {} };
+    agent.self_prompter = { isActive: () => false, shouldInterrupt: () => false };
+    agent.checkTaskDone = async () => false;
+    agent.runtimeGuards = new RuntimeGuards();
+    agent.history = makeHistory(['遗留旧任务约束']);
+    agent.prompter = {
+        profile: {},
+        promptConvo: async () => {
+            observedDuringPrompt.push(agent.history.getPinnedConstraints());
+            return '收到，已完成';
+        },
+    };
+
+    await agent.handleMessage('admin', '原地放工作台，不要挖');
+    assert.deepEqual(observedDuringPrompt[0], ['原地放工作台，不要挖'], 'stale legacy constraint must be cleared before pinning new task');
+    assert.deepEqual(agent.history.getPinnedConstraints(), [], 'legacy admin task must clear pinned constraints on completion');
+    assert.deepEqual(agent.history.state.savedSnapshots.at(-1), [], 'cleared constraints must be persisted via history.save()');
+    assert.equal(completedCount, 1);
+
+    // Follow-up legacy task sees only its own constraint, never the previous one, and ends clean
+    await agent.handleMessage('admin', '帮我砍 3 棵树');
+    assert.deepEqual(observedDuringPrompt[1], ['帮我砍 3 棵树']);
+    assert.deepEqual(agent.history.getPinnedConstraints(), []);
+    assert.equal(completedCount, 2);
+
+    // Case 2: Active AdminMission-managed turn preserves its own pin lifecycle (handleMessage must NOT clear)
+    const missionAgent = Object.create(context.TestAgent.prototype);
+    missionAgent.name = 'Neko';
+    missionAgent.shut_up = false;
+    missionAgent.supervised_skill = false;
+    missionAgent._missionEnabled = true;
+    missionAgent.adminMission = { turnManaged: true, isActive: () => true, _epoch: 1 };
+    missionAgent.bot = { modes: { flushBehaviorLog: () => '' }, chat: () => {} };
+    missionAgent.self_prompter = { isActive: () => false, shouldInterrupt: () => false };
+    missionAgent.checkTaskDone = async () => false;
+    missionAgent.runtimeGuards = new RuntimeGuards();
+    missionAgent.history = makeHistory(['任务中已有约束']);
+    missionAgent.prompter = { profile: {}, promptConvo: async () => '收到' };
+
+    await missionAgent.handleMessage('admin', '任务中已有约束');
+    assert.deepEqual(
+        missionAgent.history.getPinnedConstraints(),
+        ['任务中已有约束'],
+        'AdminMission-managed turn must NOT clear pinned constraints in handleMessage finally'
+    );
+});

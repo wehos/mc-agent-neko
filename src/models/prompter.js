@@ -264,13 +264,16 @@ export class Prompter {
         prompt = prompt.replaceAll('$NAME', this.agent.name);
 
         if (prompt.includes('$STATS')) {
-            let stats = await getCommand('!stats').perform(this.agent) + '\n';
-            stats += await getCommand('!entities').perform(this.agent) + '\n';
-            stats += await getCommand('!nearbyBlocks').perform(this.agent);
+            // System-prompt snapshots are rebuilt fresh every turn (not persisted in convo
+            // history), so they must bypass the readout dedup gate and never pollute its cache.
+            const promptReadoutOpts = { bypassReadoutGate: true };
+            let stats = await getCommand('!stats').perform(this.agent, promptReadoutOpts) + '\n';
+            stats += await getCommand('!entities').perform(this.agent, promptReadoutOpts) + '\n';
+            stats += await getCommand('!nearbyBlocks').perform(this.agent, promptReadoutOpts);
             prompt = prompt.replaceAll('$STATS', stats);
         }
         if (prompt.includes('$INVENTORY')) {
-            let inventory = await getCommand('!inventory').perform(this.agent);
+            let inventory = await getCommand('!inventory').perform(this.agent, { bypassReadoutGate: true });
             prompt = prompt.replaceAll('$INVENTORY', inventory);
         }
         if (prompt.includes('$ACTION')) {

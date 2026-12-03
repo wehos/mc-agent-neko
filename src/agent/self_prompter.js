@@ -25,7 +25,10 @@ export class SelfPrompter {
         }
         this.state = ACTIVE;
         this.prompt = prompt;
-        if (this.agent) this.agent._goalBudgetReached = null;
+        if (this.agent) {
+            this.agent._goalBudgetReached = null;
+            this.agent._goalCloseReason = null;
+        }
         try { this.agent?.runtimeGuards?.resetGoal?.(prompt); } catch (_) {}
         this.startLoop();
     }
@@ -68,16 +71,20 @@ export class SelfPrompter {
         this.loop_active = true;
         let no_command_count = 0;
         const MAX_NO_COMMAND = 3;
-        const handleGoalBudgetExhausted = async () => {
-            const budgetClose = this.agent?._goalBudgetReached;
-            if (!budgetClose) return false;
+        const handleGoalTermination = async () => {
+            const reason = this.agent?._goalBudgetReached || this.agent?._goalCloseReason;
+            if (!reason) return false;
             this.agent._goalBudgetReached = null;
+            this.agent._goalCloseReason = null;
             if (this.owner) {
                 this.loop_active = false;
                 this.interrupt = false;
-                try { await this.owner.onNoProgress(); } catch (e) { console.error('onNoProgress error:', e); }
+                try { await this.owner.onNoProgress(reason); } catch (e) { console.error('onNoProgress error:', e); }
                 return 'returned';
             }
+            const out = `Stopping auto-prompting: ${reason}`;
+            try { this.agent?.openChat?.(out); } catch (_) {}
+            console.warn(out);
             this.state = STOPPED;
             return 'break';
         };
@@ -90,16 +97,16 @@ export class SelfPrompter {
                 await new Promise(r => setTimeout(r, this.cooldown));
                 continue;
             }
-            const preBudget = await handleGoalBudgetExhausted();
-            if (preBudget === 'returned') return;
-            if (preBudget === 'break') break;
+            const preTerm = await handleGoalTermination();
+            if (preTerm === 'returned') return;
+            if (preTerm === 'break') break;
 
             const msg = `You are self-prompting with the goal: '${this.prompt}'. Your next response MUST contain a command with this syntax: !commandName. Respond:`;
 
             let used_command = await this.agent.handleMessage('system', msg, -1);
-            const postBudget = await handleGoalBudgetExhausted();
-            if (postBudget === 'returned') return;
-            if (postBudget === 'break') break;
+            const postTerm = await handleGoalTermination();
+            if (postTerm === 'returned') return;
+            if (postTerm === 'break') break;
 
             if (!used_command) {
                 // ★DSH decisionReviewNotice 有界纠偏: 自主回合只回文字没发 !command 时，
@@ -112,9 +119,9 @@ export class SelfPrompter {
                     });
                     if (reviewRes?.repairNotice && !this.interrupt) {
                         used_command = await this.agent.handleMessage('system', reviewRes.repairNotice, -1);
-                        const repairBudget = await handleGoalBudgetExhausted();
-                        if (repairBudget === 'returned') return;
-                        if (repairBudget === 'break') break;
+                        const repairTerm = await handleGoalTermination();
+                        if (repairTerm === 'returned') return;
+                        if (repairTerm === 'break') break;
                         if (used_command) {
                             no_command_count = 0;
                             try { guards.noopRounds?.reset?.(); guards.retryEvidence?.clearDecisionReview?.(); } catch (_) {}
