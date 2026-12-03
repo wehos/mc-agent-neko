@@ -379,3 +379,44 @@ test('restarted WSMessageServer gets a distinct run_id so reconnecting clients w
     assert.equal(reconnectClient.sent[0].events.length, 1);
     assert.equal(reconnectClient.sent[0].events[0].message, 'creeper behind you');
 });
+
+test('getEventsAfter reports gap=true for after_cursor=0 when event buffer overflows, and gap=false before overflow', () => {
+    const server = new WSMessageServer(0);
+    const runId = server.runId;
+
+    // Before buffer overflow (<= 512 events): after_cursor=0 has oldest=1, so gap must be false
+    for (let i = 1; i <= 10; i++) {
+        server.broadcast({ type: 'log', message: `evt ${i}` });
+    }
+    const beforeOverflow = server.getEventsAfter({ run_id: runId, after_cursor: 0, limit: 64 });
+    assert.equal(beforeOverflow.run_changed, false);
+    assert.equal(beforeOverflow.gap, false);
+    assert.equal(beforeOverflow.events[0].cursor, 1);
+
+    // Emit more events so total > 512 and oldest retained cursor > 1
+    for (let i = 11; i <= 520; i++) {
+        server.broadcast({ type: 'log', message: `evt ${i}` });
+    }
+    assert.equal(server.cursor, 520);
+
+    // Same run_id with after_cursor=0 must report gap=true because cursors 1..8 were evicted
+    const afterOverflow = server.getEventsAfter({ run_id: runId, after_cursor: 0, limit: 64 });
+    assert.equal(afterOverflow.run_changed, false);
+    assert.equal(afterOverflow.gap, true);
+    assert.equal(afterOverflow.events[0].cursor, 9);
+
+    // Also verify via handleReconnection / resume_events WS paths
+    const client = makeFakeClient();
+    server.handleReconnection(client.ws, { run_id: runId, after_cursor: 0 });
+    assert.equal(client.sent.length, 1);
+    assert.equal(client.sent[0].type, 'events_replay');
+    assert.equal(client.sent[0].run_changed, false);
+    assert.equal(client.sent[0].gap, true);
+    assert.equal(client.sent[0].events[0].cursor, 9);
+
+    // Exact boundary: after_cursor=8 expects cursor 9 (oldest retained) -> gap must be false
+    const atBoundary = server.getEventsAfter({ run_id: runId, after_cursor: 8, limit: 64 });
+    assert.equal(atBoundary.run_changed, false);
+    assert.equal(atBoundary.gap, false);
+    assert.equal(atBoundary.events[0].cursor, 9);
+});

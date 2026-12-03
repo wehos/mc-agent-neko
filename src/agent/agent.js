@@ -246,7 +246,9 @@ export class Agent {
                 // ★PR #16: 把说话人透传进任务文本 —— 否则 LLM 不知道谁在请求，
                 //   actions.js 的 resolveHumanPlayerName() 会兜底成 player_username(master)，
                 //   导致其他玩家的请求全落到 master 头上。
-                const missionText = `[玩家 ${username} 说] ${body}`;
+                // ★PR #17: 以 '!' 开头的直接/生命周期命令（如 !endGoal / !cannotComplete / !goal / !stats）
+                //   必须保留裸命令文本，避免破坏 AdminMission._submit() 的锚定生命周期匹配（误走 _handoff 标成 superseded）。
+                const missionText = body.startsWith('!') ? body : `[玩家 ${username} 说] ${body}`;
                 if (this._missionEnabled && this.adminMission) this.adminMission.submit({ text: missionText, taskId: null, origin: 'chat' });
                 else if (this.respondFunc) this.respondFunc('admin', missionText);
             } else {

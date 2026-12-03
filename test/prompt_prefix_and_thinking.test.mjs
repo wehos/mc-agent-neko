@@ -4,7 +4,7 @@ import { readFileSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-import { Prompter, isStaticPrefixOrdered } from '../src/models/prompter.js';
+import { Prompter, isStaticPrefixOrdered, hasExplicitThinkingParams } from '../src/models/prompter.js';
 import { executeCommand, getCommand } from '../src/agent/commands/index.js';
 import Vec3 from 'vec3';
 import { EvidenceReflection, normalizeEvidenceSnapshot } from '../src/models/evidence_reflection.js';
@@ -614,6 +614,103 @@ test('Prompter.promptConvo supports optional opts { thinkingOverride, retryEvide
     const prevLen = sendCalls.length;
     assert.equal(await pHigh.promptConvo(msgs, { retryEvidence: { stuckCount: 5, key: 'k2' } }), 'reply');
     assert.equal(sendCalls[prevLen].length, 2, 'explicit high thinking must never be overridden by reflection');
+});
+
+test('hasExplicitThinkingParams distinguishes explicit non-off params from off-dialect params', () => {
+    // 显式非关闭参数 -> true
+    assert.equal(hasExplicitThinkingParams({ reasoning: { effort: 'high' } }), true);
+    assert.equal(hasExplicitThinkingParams({ reasoning: { effort: 'low' } }), true);
+    assert.equal(hasExplicitThinkingParams({ reasoning_effort: 'high' }), true);
+    assert.equal(hasExplicitThinkingParams({ thinking: { type: 'enabled', budget_tokens: 4096 } }), true);
+    assert.equal(hasExplicitThinkingParams({ thinking: true }), true);
+    assert.equal(hasExplicitThinkingParams({ enable_thinking: true }), true);
+    assert.equal(hasExplicitThinkingParams({ thinking_budget: 2048 }), true);
+    assert.equal(hasExplicitThinkingParams({ thinkingConfig: { thinkingBudget: 1024 } }), true);
+    assert.equal(hasExplicitThinkingParams({ generationConfig: { thinkingConfig: { thinkingBudget: -1 } } }), true);
+    assert.equal(hasExplicitThinkingParams({ extra_body: { google: { thinking_config: { thinking_budget: 512 } } } }), true);
+
+    // 关闭参数或空参数 -> false（不能误拦截正常反思）
+    assert.equal(hasExplicitThinkingParams(null), false);
+    assert.equal(hasExplicitThinkingParams(undefined), false);
+    assert.equal(hasExplicitThinkingParams({}), false);
+    assert.equal(hasExplicitThinkingParams({ reasoning: { effort: 'none' } }), false);
+    assert.equal(hasExplicitThinkingParams({ reasoning: { effort: 'off' } }), false);
+    assert.equal(hasExplicitThinkingParams({ reasoning_effort: 'none' }), false);
+    assert.equal(hasExplicitThinkingParams({ thinking: { type: 'disabled' } }), false);
+    assert.equal(hasExplicitThinkingParams({ enable_thinking: false }), false);
+    assert.equal(hasExplicitThinkingParams({ thinking_budget: 0 }), false);
+    assert.equal(hasExplicitThinkingParams({ thinkingConfig: { thinkingBudget: 0 } }), false);
+    assert.equal(hasExplicitThinkingParams({ generationConfig: { thinkingConfig: { thinkingBudget: 0 } } }), false);
+    assert.equal(hasExplicitThinkingParams({ extra_body: { google: { thinking_config: { thinking_budget: 0 } } } }), false);
+});
+
+test('Prompter.promptConvo never downgrades explicit model.params reasoning.effort=high when top-level thinking is unset', async () => {
+    const msgs = [{ role: 'user', content: 'hello' }];
+
+    const makePrompterWithParams = ({ profileModelParams, chatModelParams }) => {
+        const calls = [];
+        const p = Object.create(Prompter.prototype);
+        p.cooldown = 0;
+        p.last_prompt_time = 0;
+        // 模拟未设顶层 thinking 时默认落成 'off'
+        p.thinking = 'off';
+        p._chat_thinking = 'off';
+        p._chat_provider = 'openai';
+        p._chat_model_name = 'gpt-5';
+        p.evidence_reflection = new EvidenceReflection({ enabled: true, minIntervalMs: 1000, minRequests: 2, attempts: 3 });
+        p.profile = {
+            conversing: 'SYS $NAME',
+            model: profileModelParams
+                ? { api: 'openai', model: 'gpt-5', params: profileModelParams }
+                : { api: 'openai', model: 'gpt-5' },
+        };
+        p.convo_examples = null;
+        p.agent = { name: 'Bot', task: { task_id: null } };
+        p._saveLog = async () => {};
+        p.chat_model = {
+            params: chatModelParams,
+            sendRequest: async (...args) => {
+                calls.push(args);
+                return 'reply';
+            },
+        };
+        return { p, calls };
+    };
+
+    // 1) profile.model.params 显式设 reasoning: { effort: 'high' }，未设顶层 thinking
+    const caseProfile = makePrompterWithParams({
+        profileModelParams: { reasoning: { effort: 'high' } },
+        chatModelParams: { reasoning: { effort: 'high' } },
+    });
+    assert.equal(
+        await caseProfile.p.promptConvo(msgs, { retryEvidence: { stuckCount: 5, key: 'explicit-high-1' } }),
+        'reply'
+    );
+    assert.equal(caseProfile.calls.length, 1);
+    assert.equal(caseProfile.calls[0].length, 2, 'must not pass thinkingOverride=low when model.params sets reasoning.effort=high');
+    assert.equal(caseProfile.p.evidence_reflection.state.selections, 0);
+
+    // 2) 仅 chat_model.params 存在显式思考参数（例如经由 _model_map 保留）也不得降级
+    const caseModelOnly = makePrompterWithParams({
+        profileModelParams: undefined,
+        chatModelParams: { reasoning: { effort: 'high' } },
+    });
+    assert.equal(
+        await caseModelOnly.p.promptConvo(msgs, { retryEvidence: { stuckCount: 5, key: 'explicit-high-2' } }),
+        'reply'
+    );
+    assert.equal(caseModelOnly.calls[0].length, 2, 'must not override when chat_model.params sets reasoning.effort=high');
+
+    // 3) 对照：_model_map 为 thinking='off' 注入的 reasoning: { effort: 'none' } 仍允许反思触发 low
+    const caseOffInjected = makePrompterWithParams({
+        profileModelParams: undefined,
+        chatModelParams: { reasoning: { effort: 'none' } },
+    });
+    assert.equal(
+        await caseOffInjected.p.promptConvo(msgs, { retryEvidence: { stuckCount: 3, key: 'off-injected-1' } }),
+        'reply'
+    );
+    assert.deepEqual(caseOffInjected.calls[0][3], { thinkingOverride: 'low' });
 });
 
 // ── 5. _model_map 扫描安全 ──────────────────────────────────────────────────

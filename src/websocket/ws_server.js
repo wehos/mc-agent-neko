@@ -200,7 +200,7 @@ class WSMessageServer {
         }
 
         const oldest = this._eventLog.length ? this._eventLog[0].cursor : (this.cursor + 1);
-        const gap = after > 0 && this._eventLog.length > 0 && (after + 1) < oldest;
+        const gap = this._eventLog.length > 0 && oldest > (after + 1);
         const matching = this._eventLog.filter((e) => e.cursor > after);
         const events = matching.slice(0, safeLimit);
         const nextCursor = events.length

@@ -8305,19 +8305,32 @@ export async function doEnchant(bot, itemNameOrArgs, choice = null, opts = {}) {
         }
 
         const curLvl = (bot.experience && Number.isFinite(bot.experience.level)) ? bot.experience.level : 0;
+        const lapisSlot = typeof et.lapisItem === 'function' ? et.lapisItem() : et.lapisItem;
+        const rawLapisCount = (lapisSlot && Number.isFinite(lapisSlot.count))
+            ? lapisSlot.count
+            : (Number.isFinite(lapis.count) ? lapis.count : 0);
+        const availableLapis = Math.max(0, Math.floor(rawLapisCount));
+
         let idx = 0;
         if (chosenIdx !== undefined && chosenIdx !== null && chosenIdx !== -1) {
             idx = Math.max(0, Math.min(offers.length - 1, Math.floor(Number(chosenIdx))));
         } else {
             let bestLevel = -1;
+            let hasLevelAffordable = false;
             for (let i = 0; i < offers.length; i++) {
-                if (offers[i] && offers[i].level > 0 && offers[i].level <= curLvl && offers[i].level > bestLevel) {
-                    bestLevel = offers[i].level;
-                    idx = i;
+                const requiredLapis = i + 1;
+                if (offers[i] && offers[i].level > 0 && offers[i].level <= curLvl) {
+                    hasLevelAffordable = true;
+                    if (availableLapis >= requiredLapis && offers[i].level > bestLevel) {
+                        bestLevel = offers[i].level;
+                        idx = i;
+                    }
                 }
             }
             if (bestLevel === -1) {
-                const msg = `All offers need more levels than you have (${curLvl}) — took the item back.`;
+                const msg = hasLevelAffordable
+                    ? `Not enough lapis_lazuli (have ${availableLapis}) for any affordable offer — took the item back.`
+                    : `All offers need more levels than you have (${curLvl}) — took the item back.`;
                 log(bot, msg);
                 return msg;
             }
@@ -8331,6 +8344,12 @@ export async function doEnchant(bot, itemNameOrArgs, choice = null, opts = {}) {
         }
         if (chosen.level > curLvl) {
             const msg = `Option ${idx + 1} costs level ${chosen.level} but you have ${curLvl}.`;
+            log(bot, msg);
+            return msg;
+        }
+        const requiredLapis = idx + 1;
+        if (availableLapis < requiredLapis) {
+            const msg = `Option ${idx + 1} requires ${requiredLapis} lapis_lazuli but you only have ${availableLapis} — took the item back.`;
             log(bot, msg);
             return msg;
         }

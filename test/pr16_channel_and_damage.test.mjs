@@ -120,9 +120,36 @@ test('PR #16: _routeIngameChat prefixes speaker into legacy respondFunc when mis
     const calls = [];
     agent.respondFunc = (src, text) => calls.push({ src, text });
 
-    agent._routeIngameChat('Bob', '!stats', { translate: '<%s> %s' }, []);
+    agent._routeIngameChat('Bob', '@neko 帮我砍树', { translate: '<%s> %s' }, []);
 
-    assert.deepEqual(calls, [{ src: 'admin', text: '[玩家 Bob 说] !stats' }]);
+    assert.deepEqual(calls, [{ src: 'admin', text: '[玩家 Bob 说] 帮我砍树' }]);
+});
+
+test('PR #17: _routeIngameChat keeps bare ! commands unprefixed for AdminMission lifecycle and legacy respondFunc', () => {
+    const { Agent } = loadAgentClass();
+    const agent = Object.create(Agent.prototype);
+    agent.name = 'Neko';
+    agent.bot = makeFakeBot();
+    agent.bot.players = { Alice: { username: 'Alice' }, Bob: { username: 'Bob' } };
+    agent._missionEnabled = true;
+    const submitted = [];
+    agent.adminMission = { submit: (m) => submitted.push(m) };
+
+    agent._routeIngameChat('Alice', '!endGoal', { translate: 'chat.type.text' }, []);
+    agent._routeIngameChat('Alice', '!cannotComplete("blocked")', { translate: 'chat.type.text' }, []);
+    agent._routeIngameChat('Alice', '@neko !endGoal', { translate: 'chat.type.text' }, []);
+
+    assert.deepEqual(submitted.map(m => m.text), [
+        '!endGoal',
+        '!cannotComplete("blocked")',
+        '!endGoal',
+    ]);
+
+    agent._missionEnabled = false;
+    const calls = [];
+    agent.respondFunc = (src, text) => calls.push({ src, text });
+    agent._routeIngameChat('Bob', '!stats', { translate: '<%s> %s' }, []);
+    assert.deepEqual(calls, [{ src: 'admin', text: '!stats' }]);
 });
 
 // ── 2. Auto /login guard & skin ordering (Defect #1) ─────────────────────────

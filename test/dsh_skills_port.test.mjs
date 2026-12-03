@@ -294,6 +294,71 @@ test('doEnchant: times out cleanly and closes table if offers stay at level=-1',
     assert.match(msg, /timed out/i);
 });
 
+test('doEnchant: auto-pick respects lapis count per slot (30 xp + 1 lapis picks slot 0)', async () => {
+    let closed = false;
+    let enchantedIdx = -1;
+    const et = {
+        enchantments: [{ level: 5 }, { level: 15 }, { level: 30 }],
+        putTargetItem: async () => {},
+        putLapis: async () => {},
+        enchant: async (idx) => { enchantedIdx = idx; },
+        takeTargetItem: async () => ({ name: 'diamond_sword' }),
+        close: () => { closed = true; },
+    };
+    const bot = makeBot({
+        experience: { level: 30 },
+        inventory: {
+            items: () => [
+                { name: 'diamond_sword', count: 1 },
+                { name: 'lapis_lazuli', count: 1 },
+            ],
+        },
+        findBlock: ({ matching }) => {
+            const blk = { name: 'enchanting_table', position: new Vec3(1, 64, 0) };
+            return matching(blk) ? blk : null;
+        },
+        openEnchantmentTable: async () => et,
+    });
+
+    const msg = await skills.doEnchant(bot, 'diamond_sword', -1, { sleep: fastSleep });
+    assert.equal(enchantedIdx, 0, 'with only 1 lapis, auto mode must pick slot 0 instead of slot 2');
+    assert.equal(closed, true, 'must close enchanting table in finally');
+    assert.match(msg, /Enchanted diamond_sword with option 1 \(cost 5 levels \+ lapis\)/);
+});
+
+test('doEnchant: explicit slot choice rejects when lapis is insufficient without calling enchant and closes table', async () => {
+    let closed = false;
+    let enchantCalled = false;
+    const et = {
+        enchantments: [{ level: 5 }, { level: 15 }, { level: 30 }],
+        lapisItem: { name: 'lapis_lazuli', count: 1 },
+        putTargetItem: async () => {},
+        putLapis: async () => {},
+        enchant: async () => { enchantCalled = true; },
+        takeTargetItem: async () => ({ name: 'diamond_sword' }),
+        close: () => { closed = true; },
+    };
+    const bot = makeBot({
+        experience: { level: 30 },
+        inventory: {
+            items: () => [
+                { name: 'diamond_sword', count: 1 },
+                { name: 'lapis_lazuli', count: 1 },
+            ],
+        },
+        findBlock: ({ matching }) => {
+            const blk = { name: 'enchanting_table', position: new Vec3(1, 64, 0) };
+            return matching(blk) ? blk : null;
+        },
+        openEnchantmentTable: async () => et,
+    });
+
+    const msg = await skills.doEnchant(bot, 'diamond_sword', 2, { sleep: fastSleep });
+    assert.equal(enchantCalled, false, 'must never call et.enchant() when lapis is insufficient for chosen slot');
+    assert.equal(closed, true, 'must safely close enchanting table on insufficient lapis rejection');
+    assert.match(msg, /Option 3 requires 3 lapis_lazuli but you only have 1/i);
+});
+
 test('!enchant command is registered and validates arguments', async () => {
     const cmd = actionsList.find((c) => c.name === '!enchant');
     assert.ok(cmd, '!enchant should be registered in actionsList');
