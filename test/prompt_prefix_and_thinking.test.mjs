@@ -13,6 +13,9 @@ import { OpenAICompatible } from '../src/models/openai_compatible.js';
 import { GPT } from '../src/models/gpt.js';
 import { Claude } from '../src/models/claude.js';
 import { Gemini } from '../src/models/gemini.js';
+import { DeepSeek } from '../src/models/deepseek.js';
+import { Qwen } from '../src/models/qwen.js';
+import { OpenRouter } from '../src/models/openrouter.js';
 import { listRegisteredApis } from '../src/models/_model_map.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -562,6 +565,162 @@ test('Gemini.sendRequest supports per-request thinkingOverride without mutating 
     assert.deepEqual(calls[0].config.thinkingConfig, { thinkingBudget: 512 });
     assert.deepEqual(calls[1].config.thinkingConfig, { thinkingBudget: 0 });
     assert.deepEqual(gem.params, { thinkingConfig: { thinkingBudget: 0 } });
+});
+
+test('DeepSeek, Qwen, and OpenRouter sendRequest apply per-request thinkingOverride without mutating this.params', async () => {
+    const turns = [{ role: 'user', content: 'hi' }];
+
+    // 1) DeepSeek: thinking: { type: 'disabled' } -> { type: 'enabled' } -> { type: 'disabled' }
+    const dsCalls = [];
+    const ds = Object.create(DeepSeek.prototype);
+    ds.model_name = 'deepseek-v4-flash';
+    ds.params = { thinking: { type: 'disabled' } };
+    ds.openai = {
+        chat: {
+            completions: {
+                create: async (pack) => {
+                    dsCalls.push(structuredClone(pack));
+                    return { choices: [{ finish_reason: 'stop', message: { content: 'ds-ok' } }] };
+                },
+            },
+        },
+    };
+    await ds.sendRequest(turns, 'sys');
+    await ds.sendRequest(turns, 'sys', '***', { thinkingOverride: 'low' });
+    await ds.sendRequest(turns, 'sys');
+    assert.deepEqual(dsCalls[0].thinking, { type: 'disabled' });
+    assert.deepEqual(dsCalls[1].thinking, { type: 'enabled' });
+    assert.deepEqual(dsCalls[2].thinking, { type: 'disabled' });
+    assert.deepEqual(ds.params, { thinking: { type: 'disabled' } });
+
+    // 2) Qwen: enable_thinking: false -> true -> false
+    const qwCalls = [];
+    const qw = Object.create(Qwen.prototype);
+    qw.model_name = 'qwen-plus';
+    qw.params = { enable_thinking: false };
+    qw.openai = {
+        chat: {
+            completions: {
+                create: async (pack) => {
+                    qwCalls.push(structuredClone(pack));
+                    return { choices: [{ finish_reason: 'stop', message: { content: 'qw-ok' } }] };
+                },
+            },
+        },
+    };
+    await qw.sendRequest(turns, 'sys');
+    await qw.sendRequest(turns, 'sys', '***', { thinkingOverride: 'low' });
+    await qw.sendRequest(turns, 'sys');
+    assert.equal(qwCalls[0].enable_thinking, false);
+    assert.equal(qwCalls[1].enable_thinking, true);
+    assert.equal(qwCalls[2].enable_thinking, false);
+    assert.deepEqual(qw.params, { enable_thinking: false });
+
+    // 3) OpenRouter: reasoning: { effort: 'none' } -> { effort: 'low' } -> { effort: 'none' }
+    const orCalls = [];
+    const or = Object.create(OpenRouter.prototype);
+    or.model_name = 'openai/gpt-5';
+    or.params = { reasoning: { effort: 'none' } };
+    or.openai = {
+        chat: {
+            completions: {
+                create: async (pack) => {
+                    orCalls.push(structuredClone(pack));
+                    return { choices: [{ finish_reason: 'stop', message: { content: 'or-ok' } }] };
+                },
+            },
+        },
+    };
+    await or.sendRequest(turns, 'sys');
+    await or.sendRequest(turns, 'sys', '*', { thinkingOverride: 'low' });
+    await or.sendRequest(turns, 'sys');
+    assert.deepEqual(orCalls[0].reasoning, { effort: 'none' });
+    assert.deepEqual(orCalls[1].reasoning, { effort: 'low' });
+    assert.deepEqual(orCalls[2].reasoning, { effort: 'none' });
+    assert.deepEqual(or.params, { reasoning: { effort: 'none' } });
+});
+
+test('DeepSeek, Qwen, and OpenRouter fall back to base params without mutating this.params when thinkingOverride is rejected', async () => {
+    const turns = [{ role: 'user', content: 'hi' }];
+
+    // 1) DeepSeek 400 rejection on thinking override
+    const dsCalls = [];
+    const ds = Object.create(DeepSeek.prototype);
+    ds.model_name = 'deepseek-v4-flash';
+    ds.params = { thinking: { type: 'disabled' } };
+    ds.openai = {
+        chat: {
+            completions: {
+                create: async (pack) => {
+                    dsCalls.push(structuredClone(pack));
+                    if (pack.thinking?.type === 'enabled') {
+                        const err = new Error('Invalid parameter: thinking is not supported');
+                        err.status = 400;
+                        throw err;
+                    }
+                    return { choices: [{ finish_reason: 'stop', message: { content: 'ds-recovered' } }] };
+                },
+            },
+        },
+    };
+    assert.equal(await ds.sendRequest(turns, 'sys', '***', { thinkingOverride: 'low' }), 'ds-recovered');
+    assert.equal(dsCalls.length, 2);
+    assert.deepEqual(dsCalls[0].thinking, { type: 'enabled' });
+    assert.deepEqual(dsCalls[1].thinking, { type: 'disabled' });
+    assert.deepEqual(ds.params, { thinking: { type: 'disabled' } });
+
+    // 2) Qwen 400 rejection on enable_thinking override
+    const qwCalls = [];
+    const qw = Object.create(Qwen.prototype);
+    qw.model_name = 'qwen-plus';
+    qw.params = { enable_thinking: false };
+    qw.openai = {
+        chat: {
+            completions: {
+                create: async (pack) => {
+                    qwCalls.push(structuredClone(pack));
+                    if (pack.enable_thinking === true) {
+                        const err = new Error('Invalid parameter: enable_thinking is not supported for this model');
+                        err.status = 400;
+                        throw err;
+                    }
+                    return { choices: [{ finish_reason: 'stop', message: { content: 'qw-recovered' } }] };
+                },
+            },
+        },
+    };
+    assert.equal(await qw.sendRequest(turns, 'sys', '***', { thinkingOverride: 'low' }), 'qw-recovered');
+    assert.equal(qwCalls.length, 2);
+    assert.equal(qwCalls[0].enable_thinking, true);
+    assert.equal(qwCalls[1].enable_thinking, false);
+    assert.deepEqual(qw.params, { enable_thinking: false });
+
+    // 3) OpenRouter unsupported_value rejection on reasoning.effort override
+    const orCalls = [];
+    const or = Object.create(OpenRouter.prototype);
+    or.model_name = 'openai/gpt-5';
+    or.params = { reasoning: { effort: 'none' } };
+    or.openai = {
+        chat: {
+            completions: {
+                create: async (pack) => {
+                    orCalls.push(structuredClone(pack));
+                    if (pack.reasoning?.effort === 'low') {
+                        const err = new Error("Unsupported value: 'low' is not supported with the model. Supported values are: 'none'.");
+                        err.code = 'unsupported_value';
+                        err.param = 'reasoning.effort';
+                        throw err;
+                    }
+                    return { choices: [{ finish_reason: 'stop', message: { content: 'or-recovered' } }] };
+                },
+            },
+        },
+    };
+    assert.equal(await or.sendRequest(turns, 'sys', '*', { thinkingOverride: 'low' }), 'or-recovered');
+    assert.equal(orCalls.length, 2);
+    assert.deepEqual(orCalls[0].reasoning, { effort: 'low' });
+    assert.deepEqual(orCalls[1].reasoning, { effort: 'none' });
+    assert.deepEqual(or.params, { reasoning: { effort: 'none' } });
 });
 
 // ── 4. Prompter.promptConvo(messages, opts) 跨包契约 ────────────────────────

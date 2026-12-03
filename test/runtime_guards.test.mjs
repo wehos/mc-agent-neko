@@ -820,3 +820,65 @@ test('PR #17 (4778219824): observationDigest preserves progressing counts and st
     assert.ok(lastVerdict.close, 'repeated unchanged observations with only volatile timestamp changes must trigger close');
     assert.match(lastVerdict.close, /repeated look-arounds/);
 });
+
+test('PR #17 (4778309707): new observation resets no-progress streak while continuous repeats and A/B oscillation still close', () => {
+    // Case 1: Furnace polling x1, x1, x2, x2, ..., x12, x12 (24 polls, 11 state increments)
+    // must never trigger notice or close because each new state resets streak & repeat window.
+    const guardsProgress = new RuntimeGuards({ closeAfter: 12 });
+    const goalId = 'smelt-iron-paired-polls';
+    for (let count = 1; count <= 12; count++) {
+        for (let rep = 0; rep < 2; rep++) {
+            const verdict = guardsProgress.onCommandExecuted({
+                goalId,
+                commandName: '!viewFurnace',
+                rawCommand: '!viewFurnace',
+                output: `Furnace status: input=${12 - count} raw_iron, fuel=4 coal, output=${count} iron_ingot`,
+                ok: true,
+                pos: { x: 10, y: 64, z: 10 },
+            });
+            assert.equal(verdict.close, undefined, `x${count} poll #${rep + 1} must not trigger close`);
+            assert.equal(verdict.notice, undefined, `x${count} poll #${rep + 1} must not trigger repetitive notice`);
+            assert.equal(guardsProgress.goalProgress.progress.streak, rep, `streak should be ${rep} on x${count} poll #${rep + 1}`);
+        }
+    }
+
+    // Case 2: Unchanged x1 repeated 12 times after initial baseline must still trigger close
+    const guardsStall = new RuntimeGuards({ closeAfter: 12 });
+    let stallVerdict = {};
+    for (let i = 0; i <= 12; i++) {
+        stallVerdict = guardsStall.onCommandExecuted({
+            goalId: 'stalled-x1',
+            commandName: '!viewFurnace',
+            rawCommand: '!viewFurnace',
+            output: 'Furnace status: input=12 raw_iron, fuel=0, output=1 iron_ingot',
+            ok: true,
+            pos: { x: 10, y: 64, z: 10 },
+        });
+        if (i < 12) {
+            assert.equal(stallVerdict.close, undefined, `repeat #${i} should not close before closeAfter=12`);
+        }
+    }
+    assert.ok(stallVerdict.close, '12 consecutive repeated x1 observations must trigger close');
+    assert.match(stallVerdict.close, /repeated look-arounds/);
+
+    // Case 3: A/B oscillation (previously seen states alternating) must still accumulate streak and close
+    const guardsOsc = new RuntimeGuards({ closeAfter: 12 });
+    const states = [
+        'Nearby blocks: stone at (10, 64, 10)',
+        'Nearby blocks: stone at (11, 64, 10)',
+    ];
+    let oscVerdict = {};
+    // 2 initial baseline states (A, B) + 12 alternating repeats (A, B, ...) -> close at 12th repeat
+    for (let i = 0; i < 14; i++) {
+        oscVerdict = guardsOsc.onCommandExecuted({
+            goalId: 'oscillating-ab',
+            commandName: '!nearbyBlocks',
+            rawCommand: '!nearbyBlocks',
+            output: states[i % 2],
+            ok: true,
+            pos: { x: 10 + (i % 2), y: 64, z: 10 },
+        });
+    }
+    assert.ok(oscVerdict.close, 'A/B alternating repeated observations must still trigger close');
+    assert.match(oscVerdict.close, /repeated look-arounds/);
+});

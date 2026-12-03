@@ -271,6 +271,8 @@ export class MovementProgress {
             this.recent = [...this.recent, { points: [], newCells: 0 }].slice(-this.window);
         } else {
             this.seen.add(digest);
+            this.streak = 0;
+            this.recent = [];
         }
         return this.verdict();
     }
