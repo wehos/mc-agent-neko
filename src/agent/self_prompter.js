@@ -25,6 +25,7 @@ export class SelfPrompter {
         }
         this.state = ACTIVE;
         this.prompt = prompt;
+        if (this.agent) this.agent._goalBudgetReached = null;
         try { this.agent?.runtimeGuards?.resetGoal?.(prompt); } catch (_) {}
         this.startLoop();
     }
@@ -67,6 +68,19 @@ export class SelfPrompter {
         this.loop_active = true;
         let no_command_count = 0;
         const MAX_NO_COMMAND = 3;
+        const handleGoalBudgetExhausted = async () => {
+            const budgetClose = this.agent?._goalBudgetReached;
+            if (!budgetClose) return false;
+            this.agent._goalBudgetReached = null;
+            if (this.owner) {
+                this.loop_active = false;
+                this.interrupt = false;
+                try { await this.owner.onNoProgress(); } catch (e) { console.error('onNoProgress error:', e); }
+                return 'returned';
+            }
+            this.state = STOPPED;
+            return 'break';
+        };
         while (!this.interrupt) {
             // ★PARK (no strike) while a supervised skill owns the body: handleMessage('system')
             //   early-returns false under supervised_skill (agent.js), so without this park each
@@ -76,21 +90,17 @@ export class SelfPrompter {
                 await new Promise(r => setTimeout(r, this.cooldown));
                 continue;
             }
-            const budgetClose = this.agent?.runtimeGuards?.stepGoal?.(this.prompt) || null;
-            if (budgetClose) {
-                console.warn(`[runtimeGuards] Goal budget reached: ${budgetClose}`);
-                if (this.owner) {
-                    this.loop_active = false;
-                    this.interrupt = false;
-                    try { await this.owner.onNoProgress(); } catch (e) { console.error('onNoProgress error:', e); }
-                    return;
-                }
-                this.state = STOPPED;
-                break;
-            }
+            const preBudget = await handleGoalBudgetExhausted();
+            if (preBudget === 'returned') return;
+            if (preBudget === 'break') break;
+
             const msg = `You are self-prompting with the goal: '${this.prompt}'. Your next response MUST contain a command with this syntax: !commandName. Respond:`;
 
             let used_command = await this.agent.handleMessage('system', msg, -1);
+            const postBudget = await handleGoalBudgetExhausted();
+            if (postBudget === 'returned') return;
+            if (postBudget === 'break') break;
+
             if (!used_command) {
                 // ★DSH decisionReviewNotice 有界纠偏: 自主回合只回文字没发 !command 时，
                 //   在同一目标内最多给一次结构化纠偏提示，而不是立刻计入放弃。
@@ -102,6 +112,9 @@ export class SelfPrompter {
                     });
                     if (reviewRes?.repairNotice && !this.interrupt) {
                         used_command = await this.agent.handleMessage('system', reviewRes.repairNotice, -1);
+                        const repairBudget = await handleGoalBudgetExhausted();
+                        if (repairBudget === 'returned') return;
+                        if (repairBudget === 'break') break;
                         if (used_command) {
                             no_command_count = 0;
                             try { guards.noopRounds?.reset?.(); guards.retryEvidence?.clearDecisionReview?.(); } catch (_) {}

@@ -123,9 +123,25 @@ export function boundedJsonReceipt(value, max, originalChars) {
     return text;
 }
 
+function truncateHeadTail(text, budget) {
+    const kept = Math.max(0, Math.floor(budget));
+    if (text.length <= kept) return text;
+    const omitted = Math.max(0, text.length - kept);
+    if (kept === 0) {
+        return `…[回执已截断 ${omitted} 字]`;
+    }
+    const headLen = Math.ceil(kept / 2);
+    const tailLen = kept - headLen;
+    if (tailLen <= 0) {
+        return text.slice(0, headLen) + `…[回执已截断 ${omitted} 字]`;
+    }
+    return `${text.slice(0, headLen)}\n…[回执已截断 ${omitted} 字]\n${text.slice(text.length - tailLen)}`;
+}
+
 /**
  * Model-visible receipt cap across content blocks.
  * JSON object blocks are shrunk via `boundedJsonReceipt` so JSON is never shredded.
+ * Plain-text blocks preserve both head and tail so terminal outcomes/errors are not lost.
  *
  * @param {Array<{ type: string, text?: string, [k: string]: unknown }>} blocks
  * @param {number} [max=1500]
@@ -152,9 +168,7 @@ export function capBlocks(blocks, max = 1500) {
             return { ...block, text };
         }
 
-        const kept = Math.max(0, left);
-        const omitted = Math.max(0, block.text.length - kept);
-        const text = block.text.slice(0, kept) + `…[回执已截断 ${omitted} 字]`;
+        const text = truncateHeadTail(block.text, left);
         left = 0;
         return { ...block, text };
     });

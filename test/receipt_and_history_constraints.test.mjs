@@ -55,6 +55,15 @@ test('capBlocks preserves JSON blocks and truncates oversized plain-text blocks 
     const plainBlocks = capBlocks([{ type: 'text', text: 'hello '.repeat(100) }], 50);
     assert.match(plainBlocks[0].text, /回执已截断/);
     assert.ok(plainBlocks[0].text.startsWith('hello '));
+
+    const headTailInput = 'START: searching for oak_log\n'
+        + 'progress line ...\n'.repeat(80)
+        + 'Collected 12 oak_log.\nInventory is full, could not collect more.';
+    const headTailCapped = capBlocks([{ type: 'text', text: headTailInput }], 180);
+    assert.ok(headTailCapped[0].text.includes('START: searching for oak_log'), 'must preserve head context');
+    assert.match(headTailCapped[0].text, /回执已截断/);
+    assert.ok(headTailCapped[0].text.includes('Collected 12 oak_log.'), 'must preserve terminal Collected summary');
+    assert.ok(headTailCapped[0].text.includes('Inventory is full, could not collect more.'), 'must preserve trailing inventory-full error');
 });
 
 test('looksLikeToolError detects soft tool errors while ignoring normal outputs', () => {
@@ -115,6 +124,21 @@ test('ActionManager integrates structure-preserving receipt truncation and soft 
     });
     assert.equal(errRes.success, false);
     assert.equal(errRes.toolError, true);
+
+    // 3. Oversized plain-text action log (>500 chars) preserves both head and tail terminal outcomes
+    const longPlainLog = 'Starting collectBlock(oak_log, 16)\n'
+        + Array.from({ length: 40 }, (_, i) => `Moving to tree #${i} at (100, 64, ${i}) and digging...`).join('\n')
+        + '\nCollected 12 oak_log.\nInventory is full, stopped collecting oak_log.';
+    assert.ok(longPlainLog.length > 500);
+    const plainRes = await mgr.runAction('longCollectAction', async () => {
+        fakeAgent.bot.output = longPlainLog;
+    });
+    assert.equal(plainRes.success, true);
+    assert.ok(plainRes.message.startsWith('Action output:\n'));
+    assert.ok(plainRes.message.includes('Starting collectBlock(oak_log, 16)'), 'must keep head of plain-text log');
+    assert.match(plainRes.message, /回执已截断/);
+    assert.ok(plainRes.message.includes('Collected 12 oak_log.'), 'must keep terminal Collected outcome');
+    assert.ok(plainRes.message.includes('Inventory is full, stopped collecting oak_log.'), 'must keep terminal inventory-full error');
 });
 
 test('History pinConstraint survives 500-char summarization truncation and clears cleanly', async () => {

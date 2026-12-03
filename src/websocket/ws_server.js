@@ -1090,19 +1090,43 @@ class WSMessageServer {
     hasInflightTask() {
         return !!(this.currentTask && !this.taskCompleted);
     }
+    _finalizeDelegation(requestKey, stamped, status, outcomeKind) {
+        if (!requestKey || !this._delegations.has(requestKey)) return;
+        const entry = this._delegations.get(requestKey);
+        entry.status = status;
+        entry.outcome_kind = outcomeKind;
+        entry.last_cursor = stamped.cursor;
+        entry.terminalFrame = stamped;
+        entry.updatedAt = Date.now();
+    }
+
     ackDuplicateTask(taskId, message, opts = {}) {
         try {
+            const safeTaskId = (typeof taskId === 'string' && taskId) ? taskId : null;
+            const explicitKey = (opts && typeof opts.requestKey === 'string' && opts.requestKey.trim())
+                ? opts.requestKey.trim()
+                : null;
+            const requestKey = explicitKey
+                || (safeTaskId ? this._taskIdToRequestKey.get(safeTaskId) : null)
+                || null;
+            const status = (opts && typeof opts.status === 'string' && opts.status.trim())
+                ? opts.status.trim()
+                : 'duplicate';
+            const outcomeKind = (opts && (opts.outcome_kind === 'completed' || opts.outcome_kind === 'reported'))
+                ? opts.outcome_kind
+                : 'reported';
             const payload = {
                 type: 'task_finished',
-                status: 'duplicate',
-                outcome_kind: 'reported',
+                status,
+                outcome_kind: outcomeKind,
                 message: String(message || '重复指令已忽略。'),
                 score: null,
                 timestamp: Date.now(),
             };
-            if (typeof taskId === 'string' && taskId) payload.task_id = taskId;
-            if (opts && typeof opts.requestKey === 'string' && opts.requestKey) payload.requestKey = opts.requestKey;
+            if (safeTaskId) payload.task_id = safeTaskId;
+            if (requestKey) payload.requestKey = requestKey;
             const stamped = this._recordEvent(payload);
+            this._finalizeDelegation(requestKey, stamped, status, outcomeKind);
             this.broadcastTaskCompletion(stamped);
         } catch (e) { console.error('ackDuplicateTask failed:', e && e.message || e); }
     }
@@ -1432,14 +1456,7 @@ class WSMessageServer {
         this._lastTaskCompletionCursor = stamped.cursor;
         this._lastTaskOutcomeKind = outcomeKind;
 
-        if (requestKey && this._delegations.has(requestKey)) {
-            const entry = this._delegations.get(requestKey);
-            entry.status = status;
-            entry.outcome_kind = outcomeKind;
-            entry.last_cursor = stamped.cursor;
-            entry.terminalFrame = stamped;
-            entry.updatedAt = Date.now();
-        }
+        this._finalizeDelegation(requestKey, stamped, status, outcomeKind);
 
         // Broadcast to all connected clients with retry mechanism
         this.broadcastTaskCompletion(stamped);

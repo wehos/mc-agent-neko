@@ -75,6 +75,7 @@ export class Agent {
         this.runtimeGuards = new RuntimeGuards({ selfNames: [this.name] });
         this._lastDamageSource = null;
         this._lastTurnResponseText = '';
+        this._goalBudgetReached = null;
         // ★2026-07-07 ADMIN MISSION (用户令): every admin command (WS 'task' + in-game chat) becomes a
         //   persistent highest-priority self-prompt mission (done/overridden/impossible/survival).
         //   Default ON; set MC_ADMIN_MISSION=0 to instantly revert to the legacy one-shot admin path
@@ -535,17 +536,21 @@ export class Agent {
                     }
 
                     const ent = (bot.entities || {})[id];
-                    const name = ent
-                        ? String(ent.name || ent.username || ent.displayName || '').toLowerCase()
+                    const isPlayer = !!(ent && ent.type === 'player');
+                    const rawName = ent
+                        ? (isPlayer
+                            ? (ent.username || ent.displayName || ent.name || '')
+                            : (ent.name || ent.displayName || ent.username || ''))
                         : '';
+                    const name = isPlayer ? String(rawName) : String(rawName).toLowerCase();
                     this._lastDamageSource = {
-                        isPlayer: !!(ent && ent.type === 'player'),
+                        isPlayer,
                         name: name || 'unknown',
                         entityId: id,
                         at: Date.now(),
                     };
                     if (name) {
-                        console.log(`★damage_event 真实攻击源: entityId=${id} name=${name} isPlayer=${!!(ent && ent.type === 'player')}`);
+                        console.log(`★damage_event 真实攻击源: entityId=${id} name=${name} isPlayer=${isPlayer}`);
                     }
                 } catch (e) { /* 记录失败绝不影响受击处理 */ }
             });
@@ -1350,11 +1355,25 @@ export class Agent {
                 ? (this.self_prompter.prompt || null)
                 : null;
             this._lastTurnResponseText = '';
+            if (self_prompt) {
+                this._goalBudgetReached = null;
+            }
 
             if (!self_prompt && this.self_prompter.isActive()) // message is from user during self-prompting
                 max_responses = 1; // force only respond to this message, then let self-prompting take over
             for (let i=0; i<max_responses; i++) {
                 if (checkInterrupt()) break;
+                const currentGoalId = this.self_prompter && this.self_prompter.isActive()
+                    ? (this.self_prompter.prompt || null)
+                    : null;
+                if (self_prompt && currentGoalId && this.runtimeGuards?.stepGoal) {
+                    const budgetClose = this.runtimeGuards.stepGoal(currentGoalId);
+                    if (budgetClose) {
+                        console.warn(`[runtimeGuards] Goal budget reached: ${budgetClose}`);
+                        this._goalBudgetReached = budgetClose;
+                        break;
+                    }
+                }
                 let history = this.history.getHistory();
                 const retryEvidence = this.runtimeGuards ? this.runtimeGuards.getRetryEvidence() : null;
                 let res = retryEvidence

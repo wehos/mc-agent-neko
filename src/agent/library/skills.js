@@ -8248,19 +8248,58 @@ export async function doEnchant(bot, itemNameOrArgs, choice = null, opts = {}) {
         await et.putTargetItem(inv);
         await et.putLapis(lapis);
 
-        const deadline = Date.now() + offerTimeoutMs;
-        while ((!Array.isArray(et.enchantments) || et.enchantments.length === 0) && Date.now() < deadline) {
-            if (bot.interrupt_code) {
-                const msg = 'Enchanting interrupted.';
-                log(bot, msg);
-                return msg;
+        const getReadyOffers = () => {
+            const list = et.enchantments;
+            if (!Array.isArray(list) || list.length === 0) return null;
+            if (!list.every((e) => e && typeof e.level === 'number' && e.level >= 0)) return null;
+            return list;
+        };
+
+        let readyFired = false;
+        let resolveReady = null;
+        let readyPromise = null;
+        const onReady = () => {
+            readyFired = true;
+            if (resolveReady) {
+                const fn = resolveReady;
+                resolveReady = null;
+                fn();
             }
-            await sleepFn(offerPollMs);
+        };
+        if (typeof et.on === 'function') {
+            readyPromise = new Promise((resolve) => { resolveReady = resolve; });
+            et.on('ready', onReady);
         }
 
-        const offers = Array.isArray(et.enchantments) ? et.enchantments : [];
-        if (offers.length === 0) {
-            const msg = 'The table offered no enchantments (item may be unenchantable or already enchanted) — took the item back.';
+        let offers = null;
+        try {
+            const deadline = Date.now() + offerTimeoutMs;
+            offers = getReadyOffers();
+            while (!offers && Date.now() < deadline) {
+                if (bot.interrupt_code) {
+                    const msg = 'Enchanting interrupted.';
+                    log(bot, msg);
+                    return msg;
+                }
+                if (readyPromise && !readyFired) {
+                    await Promise.race([sleepFn(offerPollMs), readyPromise]);
+                } else {
+                    await sleepFn(offerPollMs);
+                }
+                offers = getReadyOffers();
+            }
+        } finally {
+            if (typeof et.removeListener === 'function') {
+                et.removeListener('ready', onReady);
+            } else if (typeof et.off === 'function') {
+                et.off('ready', onReady);
+            }
+        }
+
+        if (!offers || !offers.some((e) => e.level > 0)) {
+            const msg = !offers
+                ? 'The table offered no enchantments (item may be unenchantable, already enchanted, or offers timed out) — took the item back.'
+                : 'The table offered no enchantments (item may be unenchantable or already enchanted) — took the item back.';
             log(bot, msg);
             return msg;
         }
@@ -8272,7 +8311,7 @@ export async function doEnchant(bot, itemNameOrArgs, choice = null, opts = {}) {
         } else {
             let bestLevel = -1;
             for (let i = 0; i < offers.length; i++) {
-                if (offers[i] && offers[i].level <= curLvl && offers[i].level > bestLevel) {
+                if (offers[i] && offers[i].level > 0 && offers[i].level <= curLvl && offers[i].level > bestLevel) {
                     bestLevel = offers[i].level;
                     idx = i;
                 }
@@ -8285,9 +8324,13 @@ export async function doEnchant(bot, itemNameOrArgs, choice = null, opts = {}) {
         }
 
         const chosen = offers[idx];
-        if (!chosen || chosen.level > curLvl) {
-            const need = chosen ? chosen.level : '?';
-            const msg = `Option ${idx + 1} costs level ${need} but you have ${curLvl}.`;
+        if (!chosen || chosen.level <= 0) {
+            const msg = `Option ${idx + 1} is not available for enchanting — took the item back.`;
+            log(bot, msg);
+            return msg;
+        }
+        if (chosen.level > curLvl) {
+            const msg = `Option ${idx + 1} costs level ${chosen.level} but you have ${curLvl}.`;
             log(bot, msg);
             return msg;
         }

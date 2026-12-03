@@ -238,3 +238,87 @@ test('task_finished distinguishes outcome_kind reported vs completed with run_id
     assert.equal(dupFrame.run_id, 1);
     assert.ok(dupFrame.cursor > evalFrame.cursor);
 });
+
+test('ackDuplicateTask finalizes delegation record via task_id lookup so retrying same requestKey returns terminal status', () => {
+    const server = new WSMessageServer(0);
+    const { agent, submitted } = makeFakeAgent({ missionEnabled: true });
+    server.agent = agent;
+    const { ws, sent } = makeFakeClient();
+    server.clients.add(ws);
+
+    // Active mission currently owns currentTask/currentTaskId/currentRequestKey
+    server.beginMissionTask('chop wood', 'active-task-1', 'chat', 'rk-active-1');
+
+    // 1. Incoming delegated task with explicit task_id gets accepted as running, then dropped by AdminMission._registerDrop
+    //    which only passes (taskId, reason) to ackDuplicateTask (without opts.requestKey).
+    server.handleMessage({
+        type: 'task',
+        task: 'mine 5 iron ore',
+        task_id: 'drop-task-1',
+        requestKey: 'rk-dropped-1',
+    }, ws);
+    assert.equal(submitted.length, 1);
+
+    sent.length = 0;
+    const dropReason = '机器人正在执行玩家在游戏内下达的指令「chop wood」，暂不接受新的管理指令。';
+    server.ackDuplicateTask('drop-task-1', dropReason);
+
+    const droppedFrame = sent.find((m) => m.type === 'task_finished' && m.task_id === 'drop-task-1');
+    assert.ok(droppedFrame, 'should broadcast terminal task_finished frame for dropped task');
+    assert.equal(droppedFrame.status, 'duplicate');
+    assert.equal(droppedFrame.outcome_kind, 'reported');
+    assert.equal(droppedFrame.requestKey, 'rk-dropped-1');
+    assert.equal(droppedFrame.message, dropReason);
+
+    // Active mission bookkeeping must remain untouched
+    assert.equal(server.currentTaskId, 'active-task-1');
+    assert.equal(server.currentRequestKey, 'rk-active-1');
+
+    // Retrying with the same requestKey + goal returns finalized status and terminal result (never stuck in running / null)
+    sent.length = 0;
+    server.handleMessage({
+        type: 'task',
+        task: 'mine 5 iron ore',
+        requestKey: 'rk-dropped-1',
+    }, ws);
+
+    assert.equal(submitted.length, 1, 'retry must NOT re-dispatch dropped task');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].type, 'task_status');
+    assert.equal(sent[0].attached, true);
+    assert.equal(sent[0].replayed, true);
+    assert.equal(sent[0].status, 'duplicate');
+    assert.equal(sent[0].outcome_kind, 'reported');
+    assert.equal(sent[0].message, dropReason);
+    assert.ok(sent[0].result, 'terminal result must be populated');
+    assert.equal(sent[0].result.cursor, droppedFrame.cursor);
+    assert.equal(sent[0].result.requestKey, 'rk-dropped-1');
+
+    // 2. Delegated task without explicit task_id (synthesized as req-<requestKey>) also finalizes via lookup
+    sent.length = 0;
+    server.handleMessage({
+        type: 'task',
+        task: 'smelt iron',
+        requestKey: 'rk-dropped-auto',
+    }, ws);
+    const autoTaskId = submitted[1].taskId;
+    assert.equal(autoTaskId, 'req-rk-dropped-auto');
+
+    sent.length = 0;
+    server.ackDuplicateTask(autoTaskId, '相同指令已在执行中，请勿重发。');
+    const autoDropped = sent.find((m) => m.type === 'task_finished' && m.task_id === autoTaskId);
+    assert.ok(autoDropped);
+    assert.equal(autoDropped.requestKey, 'rk-dropped-auto');
+
+    sent.length = 0;
+    server.handleMessage({
+        type: 'task',
+        task: 'smelt iron',
+        requestKey: 'rk-dropped-auto',
+    }, ws);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].type, 'task_status');
+    assert.equal(sent[0].status, 'duplicate');
+    assert.equal(sent[0].result.cursor, autoDropped.cursor);
+    assert.equal(sent[0].message, '相同指令已在执行中，请勿重发。');
+});

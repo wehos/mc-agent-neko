@@ -312,7 +312,7 @@ test('PR #16: _inferDamageCause uses verified player attacker and falls back aft
     agent.bot._client.emit('damage_event', { entityId: 100, sourceCauseId: 61, sourceDirectId: 999 });
     const cause = agent._inferDamageCause();
     assert.equal(cause.attacker.kind, 'player');
-    assert.equal(cause.attacker.name, 'alice');
+    assert.equal(cause.attacker.name, 'Alice');
     assert.equal(cause.attacker.verified, true);
 
     // Expire _lastDamageSource past 3s -> heuristic should fall back to nearby zombie
@@ -320,4 +320,36 @@ test('PR #16: _inferDamageCause uses verified player attacker and falls back aft
     const expiredCause = agent._inferDamageCause();
     assert.equal(expiredCause.attacker.kind, 'zombie');
     assert.equal(expiredCause.attacker.verified, undefined);
+});
+
+test('PR #17: damage_event prefers player username over generic ent.name="player" and announces real name on death', () => {
+    const { Agent } = loadAgentClass();
+    const agent = Object.create(Agent.prototype);
+    agent.name = 'Neko';
+    agent.bot = makeFakeBot(100);
+    agent.bot.entities = {
+        50: { id: 50, type: 'mob', name: 'Zombie', displayName: 'Zombie', position: { x: 4, y: 64, z: 0 } },
+        60: { id: 60, type: 'player', name: 'player', displayName: 'Player', username: 'Alice', position: { x: 2, y: 64, z: 0 } },
+    };
+    agent._attachDamageEventListener(agent.bot);
+
+    // Player entity has both name: 'player' and username: 'Alice'
+    agent.bot._client.emit('damage_event', { entityId: 100, sourceCauseId: 61 });
+    assert.equal(agent._lastDamageSource?.isPlayer, true);
+    assert.equal(agent._lastDamageSource?.name, 'Alice');
+
+    const playerCause = agent._inferDamageCause();
+    assert.equal(playerCause.attacker.kind, 'player');
+    assert.equal(playerCause.attacker.name, 'Alice');
+    assert.equal(playerCause.attacker.verified, true);
+    assert.equal(agent._deathCauseText(playerCause), '被 Alice 打死了');
+
+    // Mob entity still uses lowercase mob name for MOB lookup
+    agent.bot._client.emit('damage_event', { entityId: 100, sourceCauseId: 51 });
+    assert.equal(agent._lastDamageSource?.isPlayer, false);
+    assert.equal(agent._lastDamageSource?.name, 'zombie');
+
+    const mobCause = agent._inferDamageCause();
+    assert.equal(mobCause.attacker.kind, 'zombie');
+    assert.equal(agent._deathCauseText(mobCause), '被僵尸打死了');
 });

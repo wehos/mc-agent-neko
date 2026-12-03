@@ -463,3 +463,105 @@ test('Cross-package: RuntimeGuards retryEvidence is consumed by EvidenceReflecti
     assert.equal(saved2.readsSeen.length, 1);
     assert.match(saved2.readsSeen[0], /^[A-Za-z0-9._:-]{1,160}:read-only:[a-f0-9]{64}:[a-f0-9]{64}$/);
 });
+
+test('PR #17: Agent.handleMessage + SelfPrompter strictly enforce MC_MAX_GOAL_CALLS across multi-round command chains', async () => {
+    const { readFileSync } = await import('node:fs');
+    const vm = await import('node:vm');
+    const agentUrl = new URL('../src/agent/agent.js', import.meta.url);
+    const source = readFileSync(agentUrl, 'utf8')
+        .replace(/^import .*;\r?\n/gm, '')
+        .replace('export class Agent', 'class Agent');
+    const context = vm.createContext({
+        console, setTimeout, clearTimeout, Date,
+        process: { env: { DEBUG_CHAT: '0', MC_ADMIN_MULTICMD: '0' } },
+        settings: { max_commands: -1, show_command_syntax: 'none', only_chat_with: [], speak: false, chat_ingame: false },
+        handleTranslation: async (m) => m,
+        handleEnglishTranslation: async (m) => m,
+        containsCommand: (text) => {
+            const m = String(text || '').match(/![a-zA-Z]+/);
+            return m ? m[0] : null;
+        },
+        commandExists: () => true,
+        truncCommandMessage: (m) => m,
+        isAction: () => false,
+        executeCommand: async () => 'HP 20',
+        convoManager: { isOtherAgent: () => false, responseScheduledFor: () => false, inConversation: () => false },
+        sendOutputToServer: () => {},
+        wsServer: { broadcastAgentResponse: () => {}, markChatTaskComplete: () => {} },
+    });
+    new vm.Script(`${source}\nglobalThis.TestAgent = Agent;`, { filename: agentUrl.pathname }).runInContext(context);
+
+    // Case 1: Model continuously outputs !stats inside a single handleMessage('system', msg, -1) loop.
+    // With maxGoalCalls = 3, promptConvo must be called at most 3 times and SelfPrompter must escalate to owner.onNoProgress().
+    let promptConvoCalls = 0;
+    let onNoProgressCalls = 0;
+    const agent = Object.create(context.TestAgent.prototype);
+    agent.name = 'Neko';
+    agent.shut_up = false;
+    agent.supervised_skill = false;
+    agent._missionEnabled = false;
+    agent._goalBudgetReached = null;
+    agent.bot = { modes: { flushBehaviorLog: () => '' }, chat: () => {}, entity: { position: { x: 0, y: 64, z: 0 } } };
+    agent.actions = { stop: async () => {} };
+    agent.checkTaskDone = async () => false;
+    agent.runtimeGuards = new RuntimeGuards({ maxGoalCalls: 3 });
+    agent.history = {
+        add: async () => {},
+        save: () => {},
+        getHistory: () => [{ role: 'user', content: 'goal' }],
+    };
+    agent.prompter = {
+        profile: {},
+        promptConvo: async () => {
+            promptConvoCalls++;
+            return '!stats';
+        },
+    };
+    agent.self_prompter = new SelfPrompter(agent);
+    agent.self_prompter.cooldown = 1;
+    agent.self_prompter.owner = {
+        onNoProgress: async () => { onNoProgressCalls++; },
+    };
+    agent.self_prompter.prompt = '挖 10 块铁矿';
+    agent.self_prompter.state = 1;
+
+    await agent.self_prompter.startLoop();
+
+    assert.equal(promptConvoCalls, 3, 'continuous !command chain must be capped at MC_MAX_GOAL_CALLS (3)');
+    assert.equal(onNoProgressCalls, 1, 'SelfPrompter must hand off to owner.onNoProgress once goal budget is exhausted');
+    assert.equal(agent.self_prompter.loop_active, false);
+
+    // Case 2: Without owner, hitting maxGoalCalls=1 on a text-only turn also blocks the repair promptConvo and stops SelfPrompter.
+    let promptConvoCalls2 = 0;
+    const agent2 = Object.create(context.TestAgent.prototype);
+    agent2.name = 'Neko';
+    agent2.shut_up = false;
+    agent2.supervised_skill = false;
+    agent2._missionEnabled = false;
+    agent2._goalBudgetReached = null;
+    agent2.bot = { modes: { flushBehaviorLog: () => '' }, chat: () => {}, entity: { position: { x: 0, y: 64, z: 0 } } };
+    agent2.actions = { stop: async () => {} };
+    agent2.checkTaskDone = async () => false;
+    agent2.runtimeGuards = new RuntimeGuards({ maxGoalCalls: 1, maxRepairsPerGoal: 1 });
+    agent2.history = {
+        add: async () => {},
+        save: () => {},
+        getHistory: () => [{ role: 'user', content: 'goal' }],
+    };
+    agent2.prompter = {
+        profile: {},
+        promptConvo: async () => {
+            promptConvoCalls2++;
+            return '我准备去砍树了';
+        },
+    };
+    agent2.self_prompter = new SelfPrompter(agent2);
+    agent2.self_prompter.cooldown = 1;
+    agent2.self_prompter.prompt = '砍 5 棵橡树';
+    agent2.self_prompter.state = 1;
+
+    await agent2.self_prompter.startLoop();
+
+    assert.equal(promptConvoCalls2, 1, 'bounded repair turn must not exceed MC_MAX_GOAL_CALLS (1)');
+    assert.equal(agent2.self_prompter.isStopped(), true, 'SelfPrompter without owner must stop when budget is reached');
+});

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -167,6 +168,130 @@ test('doEnchant: explicit slot choice, insufficient level rejection, and empty o
     });
     assert.match(msg, /offered no enchantments/i);
     assert.equal(closed, 4, 'every exit path must close the enchanting table');
+});
+
+test('doEnchant: waits past Mineflayer level=-1 placeholder offers before selecting', async () => {
+    let closed = false;
+    let enchantedIdx = -1;
+    let pollCount = 0;
+    const et = {
+        get enchantments() {
+            pollCount++;
+            // Poll 1: Mineflayer initial placeholder slots (all -1)
+            if (pollCount === 1) return [{ level: -1 }, { level: -1 }, { level: -1 }];
+            // Poll 2: partial packet arrival (only first slot updated)
+            if (pollCount === 2) return [{ level: 6 }, { level: -1 }, { level: -1 }];
+            // Poll 3: all three offers initialized
+            return [{ level: 6 }, { level: 15 }, { level: 30 }];
+        },
+        putTargetItem: async () => {},
+        putLapis: async () => {},
+        enchant: async (idx) => { enchantedIdx = idx; },
+        takeTargetItem: async () => ({ name: 'diamond_sword' }),
+        close: () => { closed = true; },
+    };
+    const bot = makeBot({
+        experience: { level: 30 },
+        inventory: {
+            items: () => [
+                { name: 'diamond_sword', count: 1 },
+                { name: 'lapis_lazuli', count: 3 },
+            ],
+        },
+        findBlock: ({ matching }) => {
+            const blk = { name: 'enchanting_table', position: new Vec3(1, 64, 0) };
+            return matching(blk) ? blk : null;
+        },
+        openEnchantmentTable: async () => et,
+    });
+
+    const msg = await skills.doEnchant(bot, 'diamond_sword', -1, {
+        sleep: fastSleep,
+        offerTimeoutMs: 500,
+        offerPollMs: 1,
+    });
+    assert.equal(pollCount, 3, 'must keep waiting until all placeholder -1 offers become non-negative');
+    assert.equal(enchantedIdx, 2, 'should select level 30 offer once initialized');
+    assert.equal(closed, true, 'must close enchanting table in finally');
+    assert.match(msg, /Enchanted diamond_sword with option 3 \(cost 30 levels \+ lapis\)/);
+});
+
+test('doEnchant: wakes via ready event when placeholder -1 offers become ready and cleans up listener', async () => {
+    let closed = false;
+    let enchantedIdx = -1;
+    const et = new EventEmitter();
+    et.enchantments = [{ level: -1 }, { level: -1 }, { level: -1 }];
+    et.putTargetItem = async () => {};
+    et.putLapis = async () => {
+        setTimeout(() => {
+            et.enchantments = [{ level: 5 }, { level: 14 }, { level: 28 }];
+            et.emit('ready');
+        }, 10);
+    };
+    et.enchant = async (idx) => { enchantedIdx = idx; };
+    et.takeTargetItem = async () => ({ name: 'diamond_pickaxe' });
+    et.close = () => { closed = true; };
+
+    const bot = makeBot({
+        experience: { level: 30 },
+        inventory: {
+            items: () => [
+                { name: 'diamond_pickaxe', count: 1 },
+                { name: 'lapis_lazuli', count: 3 },
+            ],
+        },
+        findBlock: ({ matching }) => {
+            const blk = { name: 'enchanting_table', position: new Vec3(1, 64, 0) };
+            return matching(blk) ? blk : null;
+        },
+        openEnchantmentTable: async () => et,
+    });
+
+    const msg = await skills.doEnchant(bot, 'diamond_pickaxe', -1, {
+        offerTimeoutMs: 1000,
+        offerPollMs: 250,
+    });
+    assert.equal(enchantedIdx, 2);
+    assert.equal(closed, true);
+    assert.equal(et.listenerCount('ready'), 0, 'ready listener must be removed after wait');
+    assert.match(msg, /Enchanted diamond_pickaxe with option 3 \(cost 28 levels \+ lapis\)/);
+});
+
+test('doEnchant: times out cleanly and closes table if offers stay at level=-1', async () => {
+    let closed = false;
+    let enchantCalled = false;
+    const et = {
+        enchantments: [{ level: -1 }, { level: -1 }, { level: -1 }],
+        putTargetItem: async () => {},
+        putLapis: async () => {},
+        enchant: async () => { enchantCalled = true; },
+        takeTargetItem: async () => ({ name: 'iron_sword' }),
+        close: () => { closed = true; },
+    };
+    const bot = makeBot({
+        experience: { level: 30 },
+        inventory: {
+            items: () => [
+                { name: 'iron_sword', count: 1 },
+                { name: 'lapis_lazuli', count: 3 },
+            ],
+        },
+        findBlock: ({ matching }) => {
+            const blk = { name: 'enchanting_table', position: new Vec3(1, 64, 0) };
+            return matching(blk) ? blk : null;
+        },
+        openEnchantmentTable: async () => et,
+    });
+
+    const msg = await skills.doEnchant(bot, 'iron_sword', -1, {
+        sleep: async () => new Promise((r) => setTimeout(r, 5)),
+        offerTimeoutMs: 20,
+        offerPollMs: 5,
+    });
+    assert.equal(enchantCalled, false, 'must not enchant when offers never initialized');
+    assert.equal(closed, true, 'must close enchanting table on placeholder timeout');
+    assert.match(msg, /offered no enchantments/i);
+    assert.match(msg, /timed out/i);
 });
 
 test('!enchant command is registered and validates arguments', async () => {
